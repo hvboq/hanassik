@@ -258,10 +258,12 @@ class HanassikStore extends ChangeNotifier {
 
     final existingBytes = runs.fold<int>(
       0,
-      (total, run) => total + run.attachments.fold<int>(
-        0,
-        (sum, attachment) => sum + attachment.dataBase64.length,
-      ),
+      (total, run) =>
+          total +
+          run.attachments.fold<int>(
+            0,
+            (sum, attachment) => sum + attachment.dataBase64.length,
+          ),
     );
     final newBytes = normalizedAttachments.fold<int>(
       0,
