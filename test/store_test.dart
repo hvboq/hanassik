@@ -372,6 +372,28 @@ void main() {
         hasLength(HanassikStore.maxAttachmentsPerRun));
   });
 
+  test('attachment total limit preserves existing data', () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 'attached', title: '첨부 업무', steps: ['확인']),
+    );
+    final run = store.runs.single;
+    final existing = WorkAttachment(
+      id: 'existing',
+      name: 'existing.bin',
+      dataBase64: 'A' * HanassikStore.maxTotalAttachmentEncodedBytes,
+    );
+    store.runs[0] = run.copyWith(attachments: [existing]);
+
+    final saved = await store.addAttachments(run.id, [
+      WorkAttachment(id: 'new', name: 'new.txt', dataBase64: 'AA=='),
+    ]);
+
+    expect(saved, isFalse);
+    expect(store.runs.single.attachments.single.id, 'existing');
+  });
+
   test('load recovers invalid attachments and removeAttachment deletes one',
       () async {
     SharedPreferences.setMockInitialValues({

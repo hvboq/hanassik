@@ -18,6 +18,8 @@ class HanassikStore extends ChangeNotifier {
   static const maxStepsPerTemplate = 20;
   static const maxAttachmentsPerRun = 5;
   static const maxAttachmentBytes = 2 * 1024 * 1024;
+  static const maxTotalAttachmentEncodedBytes =
+      4 * ((20 * 1024 * 1024 + 2) ~/ 3);
   static const maxSavedTemplates = 100;
   static const maxSavedRuns = 100;
 
@@ -251,6 +253,21 @@ class HanassikStore extends ChangeNotifier {
     }
 
     if (normalizedAttachments.isEmpty) {
+      return false;
+    }
+
+    final existingBytes = runs.fold<int>(
+      0,
+      (total, run) => total + run.attachments.fold<int>(
+        0,
+        (sum, attachment) => sum + attachment.dataBase64.length,
+      ),
+    );
+    final newBytes = normalizedAttachments.fold<int>(
+      0,
+      (total, attachment) => total + attachment.dataBase64.length,
+    );
+    if (existingBytes + newBytes > maxTotalAttachmentEncodedBytes) {
       return false;
     }
 
