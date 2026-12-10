@@ -1,13 +1,70 @@
 import 'package:flutter/material.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:file_picker/src/platform/file_picker_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanassik/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class TestFilePicker extends FilePickerPlatform {
+  bool? requestedStream;
+
+  @override
+  Future<FilePickerResult?> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    bool allowMultiple = false,
+    bool withData = false,
+    bool withReadStream = false,
+    bool lockParentWindow = false,
+    bool readSequential = false,
+    bool cancelUploadOnWindowBlur = true,
+  }) async {
+    requestedStream = withReadStream && !withData;
+    return FilePickerResult([
+      PlatformFile(
+          name: 'sample.txt', size: 3, readStream: Stream.value([1, 2, 3])),
+    ]);
+  }
+
+  @override
+  Future<bool?> clearTemporaryFiles() async => true;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  testWidgets('adds a selected attachment using a stream', (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final previous = FilePickerPlatform.instance;
+    final picker = TestFilePicker();
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(picker.requestedStream, isTrue);
+    expect(find.text('sample.txt'), findsOneWidget);
   });
 
   testWidgets('starts a checklist run from a saved template', (tester) async {
