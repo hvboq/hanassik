@@ -385,7 +385,7 @@ class RunsView extends StatelessWidget {
     }
 
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final result = await FilePicker.pickFiles(
         allowMultiple: true,
         withData: false,
         withReadStream: true,
@@ -452,7 +452,7 @@ class RunsView extends StatelessWidget {
     } finally {
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
         try {
-          await FilePicker.platform.clearTemporaryFiles();
+          await FilePicker.clearTemporaryFiles();
         } on Object {
           // The operating system can still evict the temporary cache.
         }
