@@ -11,6 +11,11 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
+    if (project.name == "file_picker") {
+        project.beforeEvaluate {
+            project.ext.flutter = [compileSdkVersion: project(":app").android.compileSdk]
+        }
+    }
 }
 
 tasks.register("clean", Delete) {
