@@ -340,6 +340,14 @@ void main() {
           name: '빈 파일',
           dataBase64: '',
         ),
+        WorkAttachment(
+          id: 'oversized',
+          name: 'large.bin',
+          dataBase64: base64Encode(List.filled(
+            HanassikStore.maxAttachmentBytes + 1,
+            0,
+          )),
+        ),
         for (var index = 0; index < 10; index++)
           WorkAttachment(
             id: 'extra-$index',
@@ -355,6 +363,8 @@ void main() {
         hasLength(HanassikStore.maxAttachmentsPerRun));
     expect(store.runs.single.attachments.first.name, '현장 사진.png');
     expect(store.runs.single.attachments.first.mimeType, 'image/png');
+    expect(store.runs.single.attachments.any((item) => item.id == 'oversized'),
+        isFalse);
 
     final savedRuns = jsonDecode(preferences.getString(_runsKey)!) as List;
     expect(savedRuns.single['attachments'], isA<List>());

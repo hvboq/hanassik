@@ -694,7 +694,8 @@ class HanassikStore extends ChangeNotifier {
     recovered = recovered || name.recovered;
 
     final dataBase64 = attachment.dataBase64.trim();
-    if (dataBase64.isEmpty) {
+    if (dataBase64.isEmpty ||
+        dataBase64.length > 4 * ((maxAttachmentBytes + 2) ~/ 3)) {
       return null;
     }
     recovered = recovered || dataBase64 != attachment.dataBase64;
