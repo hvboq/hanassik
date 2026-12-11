@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -731,7 +733,7 @@ class AttachmentsSection extends StatelessWidget {
   }
 }
 
-class AttachmentTile extends StatelessWidget {
+class AttachmentTile extends StatefulWidget {
   const AttachmentTile({
     super.key,
     required this.attachment,
@@ -740,6 +742,81 @@ class AttachmentTile extends StatelessWidget {
 
   final WorkAttachment attachment;
   final Future<void> Function() onRemove;
+
+  @override
+  State<AttachmentTile> createState() => _AttachmentTileState();
+}
+
+class _AttachmentTileState extends State<AttachmentTile> {
+  static Future<void> _decodeQueue = Future.value();
+  ui.Image? _preview;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPreview();
+  }
+
+  @override
+  void didUpdateWidget(AttachmentTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment != widget.attachment) {
+      _preview?.dispose();
+      _preview = null;
+      _loadPreview();
+    }
+  }
+
+  void _loadPreview() {
+    final generation = ++_generation;
+    if (!widget.attachment.isImage) return;
+    final attachment = widget.attachment;
+    _decodeQueue = _decodeQueue.then((_) async {
+      if (!mounted || generation != _generation) return;
+      ui.ImmutableBuffer? buffer;
+      ui.ImageDescriptor? descriptor;
+      ui.Codec? codec;
+      try {
+        buffer = await ui.ImmutableBuffer.fromUint8List(attachment.bytes);
+        descriptor = await ui.ImageDescriptor.encoded(buffer);
+        final width = descriptor.width;
+        final height = descriptor.height;
+        if (width <= 0 ||
+            height <= 0 ||
+            width > 4096 ||
+            height > 4096 ||
+            width * height > 16000000) return;
+        final scale = math.min(1.0, math.min(396 / width, 258 / height));
+        codec = await descriptor.instantiateCodec(
+          targetWidth: math.max(1, (width * scale).round()),
+          targetHeight: math.max(1, (height * scale).round()),
+        );
+        final image = (await codec.getNextFrame()).image;
+        if (!mounted ||
+            generation != _generation ||
+            image.width > 396 ||
+            image.height > 258) {
+          image.dispose();
+        } else {
+          setState(() => _preview = image);
+        }
+      } catch (_) {
+        // Leave the attachment removable if its preview cannot be decoded.
+      } finally {
+        codec?.dispose();
+        descriptor?.dispose();
+        buffer?.dispose();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _generation++;
+    _preview?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -759,18 +836,14 @@ class AttachmentTile extends StatelessWidget {
           SizedBox(
             height: 86,
             width: double.infinity,
-            child: attachment.isImage
-                ? Image.memory(
-                    attachment.bytes,
-                    fit: BoxFit.cover,
-                    cacheHeight: 258,
-                    errorBuilder: (context, _, __) =>
-                        const Icon(Icons.broken_image_outlined),
-                  )
+            child: _preview != null
+                ? RawImage(image: _preview, fit: BoxFit.cover)
                 : ColoredBox(
                     color: colorScheme.surfaceContainerHighest,
-                    child: const Center(
-                      child: Icon(Icons.insert_drive_file_outlined),
+                    child: Center(
+                      child: Icon(widget.attachment.isImage
+                          ? Icons.image_outlined
+                          : Icons.insert_drive_file_outlined),
                     ),
                   ),
           ),
@@ -780,7 +853,7 @@ class AttachmentTile extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    attachment.name,
+                    widget.attachment.name,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall,
@@ -788,7 +861,7 @@ class AttachmentTile extends StatelessWidget {
                 ),
                 IconButton(
                   tooltip: '첨부파일 삭제',
-                  onPressed: onRemove,
+                  onPressed: widget.onRemove,
                   icon: const Icon(Icons.close),
                   iconSize: 18,
                   constraints: const BoxConstraints(

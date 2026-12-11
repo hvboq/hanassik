@@ -1,12 +1,18 @@
+import 'dart:convert';
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_picker/src/platform/file_picker_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanassik/main.dart';
+import 'package:hanassik/home_screen.dart';
+import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class TestFilePicker extends FilePickerPlatform {
   bool? requestedStream;
+  bool? requestedMultiple;
 
   @override
   Future<FilePickerResult?> pickFiles({
@@ -24,6 +30,7 @@ class TestFilePicker extends FilePickerPlatform {
     bool cancelUploadOnWindowBlur = true,
   }) async {
     requestedStream = withReadStream && !withData;
+    requestedMultiple = allowMultiple;
     return FilePickerResult([
       PlatformFile(
           name: 'sample.txt', size: 3, readStream: Stream.value([1, 2, 3])),
@@ -64,7 +71,69 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(picker.requestedStream, isTrue);
+    expect(picker.requestedMultiple, isTrue);
     expect(find.text('sample.txt'), findsOneWidget);
+  });
+
+  testWidgets(
+      'image attachments show a bounded still preview and can be removed',
+      (tester) async {
+    var removed = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: AttachmentTile(
+          attachment: WorkAttachment(
+            id: 'image',
+            name: 'photo.png',
+            mimeType: 'image/png',
+            dataBase64:
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          ),
+          onRemove: () async => removed = true,
+        ),
+      ),
+    ));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+    await tester.pump();
+    expect(find.byType(RawImage), findsOneWidget);
+    expect(find.text('photo.png'), findsOneWidget);
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    expect(removed, isTrue);
+  });
+
+  testWidgets('large panorama remains removable without a preview',
+      (tester) async {
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder).drawColor(Colors.green, BlendMode.src);
+    final source =
+        await tester.runAsync(() => recorder.endRecording().toImage(4097, 1));
+    final bytes = await tester
+        .runAsync(() => source!.toByteData(format: ui.ImageByteFormat.png));
+    source!.dispose();
+    var removed = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: AttachmentTile(
+          attachment: WorkAttachment(
+            id: 'panorama',
+            name: 'panorama.png',
+            mimeType: 'image/png',
+            dataBase64: base64Encode(bytes!.buffer.asUint8List()),
+          ),
+          onRemove: () async => removed = true,
+        ),
+      ),
+    ));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    });
+    await tester.pump();
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.byIcon(Icons.image_outlined), findsOneWidget);
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    expect(removed, isTrue);
   });
 
   testWidgets('starts a checklist run from a saved template', (tester) async {
