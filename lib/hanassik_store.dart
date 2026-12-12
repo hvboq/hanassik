@@ -6,6 +6,50 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'models.dart';
 
+class ImageHeaderInspection {
+  const ImageHeaderInspection._({
+    required this.isRecognizedImage,
+    required this.isValid,
+    this.mimeType,
+    this.width = 0,
+    this.height = 0,
+    this.frameCount = 0,
+    this.durationMs = 0,
+  });
+
+  const ImageHeaderInspection.notImage()
+      : this._(isRecognizedImage: false, isValid: false);
+
+  const ImageHeaderInspection.invalid(String mimeType)
+      : this._(isRecognizedImage: true, isValid: false, mimeType: mimeType);
+
+  const ImageHeaderInspection.valid({
+    required String mimeType,
+    required int width,
+    required int height,
+    int frameCount = 1,
+    int durationMs = 0,
+  }) : this._(
+          isRecognizedImage: true,
+          isValid: true,
+          mimeType: mimeType,
+          width: width,
+          height: height,
+          frameCount: frameCount,
+          durationMs: durationMs,
+        );
+
+  final bool isRecognizedImage;
+  final bool isValid;
+  final String? mimeType;
+  final int width;
+  final int height;
+  final int frameCount;
+  final int durationMs;
+
+  int get pixelCount => width * height;
+}
+
 class HanassikStore extends ChangeNotifier {
   static const _templatesKey = 'hanassik.templates';
   static const _runsKey = 'hanassik.runs';
@@ -20,6 +64,13 @@ class HanassikStore extends ChangeNotifier {
   static const maxAttachmentBytes = 2 * 1024 * 1024;
   static const maxTotalAttachmentEncodedBytes =
       4 * ((20 * 1024 * 1024 + 2) ~/ 3);
+  static const maxImageDimension = 4096;
+  static const maxImagePixels = 16000000;
+  static const maxImagePixelsPerRun = 32000000;
+  static const maxImageFrames = 60;
+  static const maxImageDurationMs = 15000;
+  static const maxPreviewWidth = 396;
+  static const maxPreviewHeight = 258;
   static const maxSavedTemplates = 100;
   static const maxSavedRuns = 100;
 
@@ -240,6 +291,7 @@ class HanassikStore extends ChangeNotifier {
     final seenIds = {
       for (final attachment in run.attachments) attachment.id,
     };
+    var totalImagePixels = runImagePixelCount(run.attachments);
     for (final attachment in attachments) {
       if (normalizedAttachments.length == remainingSlots) {
         break;
@@ -249,6 +301,11 @@ class HanassikStore extends ChangeNotifier {
       if (normalized == null) {
         continue;
       }
+      if (normalized.imagePixels > 0 &&
+          totalImagePixels + normalized.imagePixels > maxImagePixelsPerRun) {
+        continue;
+      }
+      totalImagePixels += normalized.imagePixels;
       normalizedAttachments.add(normalized.value);
     }
 
@@ -666,6 +723,7 @@ class HanassikStore extends ChangeNotifier {
     var recovered = false;
     final attachments = <WorkAttachment>[];
     final seenIds = <String>{};
+    var totalImagePixels = 0;
     for (final item in raw) {
       final json = _asStringKeyedMap(item);
       if (json == null) {
@@ -686,7 +744,13 @@ class HanassikStore extends ChangeNotifier {
         recovered = true;
         continue;
       }
+      if (attachment.imagePixels > 0 &&
+          totalImagePixels + attachment.imagePixels > maxImagePixelsPerRun) {
+        recovered = true;
+        continue;
+      }
 
+      totalImagePixels += attachment.imagePixels;
       attachments.add(attachment.value);
       recovered = recovered || attachment.recovered;
     }
@@ -694,7 +758,449 @@ class HanassikStore extends ChangeNotifier {
     return _StorageList(attachments, recovered);
   }
 
-  static _StorageItem<WorkAttachment>? _normalizeAttachment(
+  static int runImagePixelCount(List<WorkAttachment> attachments) {
+    var total = 0;
+    for (final attachment in attachments) {
+      if (!attachment.isImage) {
+        continue;
+      }
+      try {
+        final inspection = inspectImageBytes(attachment.bytes);
+        if (inspection.isValid) {
+          total += inspection.pixelCount;
+        }
+      } on FormatException {
+        continue;
+      }
+    }
+    return total;
+  }
+
+  static ImageHeaderInspection inspectImageBytes(Uint8List bytes) {
+    if (bytes.length >= 8 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47 &&
+        bytes[4] == 0x0D &&
+        bytes[5] == 0x0A &&
+        bytes[6] == 0x1A &&
+        bytes[7] == 0x0A) {
+      return _inspectPng(bytes);
+    }
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xFF &&
+        bytes[1] == 0xD8 &&
+        bytes[2] == 0xFF) {
+      return _inspectJpeg(bytes);
+    }
+    if (bytes.length >= 6 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38 &&
+        (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+        bytes[5] == 0x61) {
+      return _inspectGif(bytes);
+    }
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return _inspectWebp(bytes);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      return _inspectBmp(bytes);
+    }
+    return const ImageHeaderInspection.notImage();
+  }
+
+  static bool _isWithinDimensionBounds(int width, int height) {
+    return width > 0 &&
+        height > 0 &&
+        width <= maxImageDimension &&
+        height <= maxImageDimension &&
+        width * height <= maxImagePixels;
+  }
+
+  static ImageHeaderInspection _inspectPng(Uint8List bytes) {
+    const mime = 'image/png';
+    if (bytes.length < 33) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final data = ByteData.sublistView(bytes);
+    final ihdrLen = data.getUint32(8, Endian.big);
+    final ihdrType = data.getUint32(12, Endian.big);
+    if (ihdrLen != 13 || ihdrType != 0x49484452) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final width = data.getUint32(16, Endian.big);
+    final height = data.getUint32(20, Endian.big);
+    if (!_isWithinDimensionBounds(width, height)) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
+    var offset = 33;
+    var chunks = 0;
+    var frameCount = 1;
+    var durationMs = 0;
+    var hasActl = false;
+    while (offset + 12 <= bytes.length && chunks < 512) {
+      chunks++;
+      final len = data.getUint32(offset, Endian.big);
+      final type = data.getUint32(offset + 4, Endian.big);
+      if (len > bytes.length - offset - 12) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      if (type == 0x6163544C) {
+        // acTL (APNG animation control)
+        if (len != 8) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final numFrames = data.getUint32(offset + 8, Endian.big);
+        if (numFrames <= 0 || numFrames > maxImageFrames) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        frameCount = numFrames;
+        hasActl = true;
+      } else if (type == 0x6663544C) {
+        // fcTL (APNG frame control)
+        if (len != 26) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final delayNum = data.getUint16(offset + 28, Endian.big);
+        final delayDen = data.getUint16(offset + 30, Endian.big);
+        final den = delayDen == 0 ? 100 : delayDen;
+        durationMs += (delayNum * 1000) ~/ den;
+        if (durationMs > maxImageDurationMs) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+      } else if (type == 0x49454E44) {
+        // IEND
+        break;
+      } else if (type == 0x49444154 && !hasActl) {
+        // Per APNG spec, acTL must precede the first IDAT.
+        break;
+      }
+      offset += 12 + len;
+    }
+    if (hasActl && chunks >= 512) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
+    return ImageHeaderInspection.valid(
+      mimeType: mime,
+      width: width,
+      height: height,
+      frameCount: frameCount,
+      durationMs: durationMs,
+    );
+  }
+
+  static ImageHeaderInspection _inspectJpeg(Uint8List bytes) {
+    const mime = 'image/jpeg';
+    final data = ByteData.sublistView(bytes);
+    var offset = 2;
+    var markers = 0;
+    while (offset < bytes.length && markers < 512) {
+      while (offset < bytes.length && bytes[offset] != 0xFF) {
+        offset++;
+      }
+      while (offset < bytes.length && bytes[offset] == 0xFF) {
+        offset++;
+      }
+      if (offset >= bytes.length) {
+        break;
+      }
+      final marker = bytes[offset++];
+      markers++;
+      if (marker == 0xD9 || marker == 0xDA) {
+        break;
+      }
+      if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+        continue;
+      }
+      if (offset + 2 > bytes.length) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final segLen = data.getUint16(offset, Endian.big);
+      if (segLen < 2 || segLen > bytes.length - offset) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final isSof = marker >= 0xC0 &&
+          marker <= 0xCF &&
+          marker != 0xC4 &&
+          marker != 0xC8 &&
+          marker != 0xCC;
+      if (isSof) {
+        if (segLen < 7) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final height = data.getUint16(offset + 3, Endian.big);
+        final width = data.getUint16(offset + 5, Endian.big);
+        if (!_isWithinDimensionBounds(width, height)) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        return ImageHeaderInspection.valid(
+          mimeType: mime,
+          width: width,
+          height: height,
+        );
+      }
+      offset += segLen;
+    }
+    return const ImageHeaderInspection.invalid(mime);
+  }
+
+  static ImageHeaderInspection _inspectGif(Uint8List bytes) {
+    const mime = 'image/gif';
+    if (bytes.length < 13) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final data = ByteData.sublistView(bytes);
+    final width = data.getUint16(6, Endian.little);
+    final height = data.getUint16(8, Endian.little);
+    if (!_isWithinDimensionBounds(width, height)) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final packed = bytes[10];
+    final gctSize = (packed & 0x80) != 0 ? 3 * (1 << ((packed & 0x07) + 1)) : 0;
+    var offset = 13 + gctSize;
+    if (offset > bytes.length) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
+    var frameCount = 0;
+    var durationMs = 0;
+    var blocks = 0;
+    while (offset < bytes.length && blocks < 1024) {
+      final introducer = bytes[offset];
+      if (introducer == 0x3B) {
+        break;
+      }
+      blocks++;
+      if (introducer == 0x2C) {
+        if (offset + 10 > bytes.length) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        frameCount++;
+        if (frameCount > maxImageFrames) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final fw = data.getUint16(offset + 5, Endian.little);
+        final fh = data.getUint16(offset + 7, Endian.little);
+        if (!_isWithinDimensionBounds(fw, fh)) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final lctPacked = bytes[offset + 9];
+        final lctSize =
+            (lctPacked & 0x80) != 0 ? 3 * (1 << ((lctPacked & 0x07) + 1)) : 0;
+        offset += 10 + lctSize + 1;
+        offset = _skipGifSubBlocks(bytes, offset);
+        if (offset < 0) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+      } else if (introducer == 0x21) {
+        if (offset + 2 > bytes.length) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final label = bytes[offset + 1];
+        offset += 2;
+        if (label == 0xF9 && offset + 6 <= bytes.length && bytes[offset] == 4) {
+          final delayCs = data.getUint16(offset + 2, Endian.little);
+          durationMs += delayCs * 10;
+          if (durationMs > maxImageDurationMs) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+        }
+        offset = _skipGifSubBlocks(bytes, offset);
+        if (offset < 0) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+      } else {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+    }
+    if (frameCount == 0 || blocks >= 1024) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
+    return ImageHeaderInspection.valid(
+      mimeType: mime,
+      width: width,
+      height: height,
+      frameCount: frameCount,
+      durationMs: durationMs,
+    );
+  }
+
+  static int _skipGifSubBlocks(Uint8List bytes, int offset) {
+    if (offset > bytes.length) {
+      return -1;
+    }
+    while (offset < bytes.length) {
+      final subLen = bytes[offset++];
+      if (subLen == 0) {
+        return offset;
+      }
+      if (subLen > bytes.length - offset) {
+        return -1;
+      }
+      offset += subLen;
+    }
+    return -1;
+  }
+
+  static ImageHeaderInspection _inspectWebp(Uint8List bytes) {
+    const mime = 'image/webp';
+    if (bytes.length < 20) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final data = ByteData.sublistView(bytes);
+    final fourCc = data.getUint32(12, Endian.big);
+    final chunkSize = data.getUint32(16, Endian.little);
+    if (fourCc == 0x56503820) {
+      // VP8 (lossy)
+      if (bytes.length < 30 ||
+          bytes[23] != 0x9D ||
+          bytes[24] != 0x01 ||
+          bytes[25] != 0x2A) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final width = data.getUint16(26, Endian.little) & 0x3FFF;
+      final height = data.getUint16(28, Endian.little) & 0x3FFF;
+      if (!_isWithinDimensionBounds(width, height)) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      return ImageHeaderInspection.valid(
+        mimeType: mime,
+        width: width,
+        height: height,
+      );
+    }
+    if (fourCc == 0x5650384C) {
+      // VP8L (lossless)
+      if (bytes.length < 25 || bytes[20] != 0x2F) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final bits = data.getUint32(21, Endian.little);
+      final width = (bits & 0x3FFF) + 1;
+      final height = ((bits >> 14) & 0x3FFF) + 1;
+      if (!_isWithinDimensionBounds(width, height)) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      return ImageHeaderInspection.valid(
+        mimeType: mime,
+        width: width,
+        height: height,
+      );
+    }
+    if (fourCc == 0x56503858) {
+      // VP8X (extended)
+      if (bytes.length < 30 || chunkSize < 10) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final flags = bytes[20];
+      final width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      final height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (!_isWithinDimensionBounds(width, height)) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      if ((flags & 0x02) == 0) {
+        return ImageHeaderInspection.valid(
+          mimeType: mime,
+          width: width,
+          height: height,
+        );
+      }
+      final paddedFirst = chunkSize + (chunkSize & 1);
+      if (paddedFirst > bytes.length - 20) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      var offset = 20 + paddedFirst;
+      var chunks = 0;
+      var frameCount = 0;
+      var durationMs = 0;
+      while (offset + 8 <= bytes.length && chunks < 512) {
+        chunks++;
+        final tag = data.getUint32(offset, Endian.big);
+        final len = data.getUint32(offset + 4, Endian.little);
+        final padded = len + (len & 1);
+        if (len > bytes.length - offset - 8 ||
+            padded > bytes.length - offset - 8) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        if (tag == 0x414E4D46) {
+          // ANMF
+          if (len < 16) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+          frameCount++;
+          if (frameCount > maxImageFrames) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+          final p = offset + 8;
+          final frameDur =
+              bytes[p + 12] | (bytes[p + 13] << 8) | (bytes[p + 14] << 16);
+          durationMs += frameDur;
+          if (durationMs > maxImageDurationMs) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+        }
+        offset += 8 + padded;
+      }
+      if (frameCount == 0 || chunks >= 512) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      return ImageHeaderInspection.valid(
+        mimeType: mime,
+        width: width,
+        height: height,
+        frameCount: frameCount,
+        durationMs: durationMs,
+      );
+    }
+    return const ImageHeaderInspection.invalid(mime);
+  }
+
+  static ImageHeaderInspection _inspectBmp(Uint8List bytes) {
+    const mime = 'image/bmp';
+    if (bytes.length < 26) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    final data = ByteData.sublistView(bytes);
+    final dibSize = data.getUint32(14, Endian.little);
+    int width;
+    int height;
+    if (dibSize == 12) {
+      width = data.getUint16(18, Endian.little);
+      height = data.getUint16(20, Endian.little);
+    } else if (dibSize >= 40) {
+      width = data.getInt32(18, Endian.little);
+      final rawHeight = data.getInt32(22, Endian.little);
+      if (rawHeight == 0 || rawHeight == -0x80000000) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      height = rawHeight.abs();
+    } else {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    if (!_isWithinDimensionBounds(width, height)) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    return ImageHeaderInspection.valid(
+      mimeType: mime,
+      width: width,
+      height: height,
+    );
+  }
+
+  static _NormalizedAttachment? _normalizeAttachment(
     WorkAttachment attachment,
     Set<String> seenIds,
   ) {
@@ -719,8 +1225,9 @@ class HanassikStore extends ChangeNotifier {
     }
     recovered = recovered || dataBase64 != attachment.dataBase64;
 
+    final Uint8List bytes;
     try {
-      final bytes = base64Decode(dataBase64);
+      bytes = base64Decode(dataBase64);
       if (bytes.isEmpty || bytes.lengthInBytes > maxAttachmentBytes) {
         return null;
       }
@@ -728,17 +1235,34 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final mimeType = attachment.mimeType?.trim();
+    var mimeType = attachment.mimeType?.trim();
     recovered = recovered || mimeType != attachment.mimeType;
+    if (mimeType != null && mimeType.isEmpty) {
+      mimeType = null;
+    }
 
-    return _StorageItem(
-      attachment.copyWith(
+    var imagePixels = 0;
+    if (mimeType != null && mimeType.startsWith('image/')) {
+      final inspection = inspectImageBytes(bytes);
+      if (!inspection.isValid) {
+        return null;
+      }
+      if (mimeType != inspection.mimeType) {
+        mimeType = inspection.mimeType;
+        recovered = true;
+      }
+      imagePixels = inspection.pixelCount;
+    }
+
+    return _NormalizedAttachment(
+      WorkAttachment(
         id: id.value,
         name: name.value,
         dataBase64: dataBase64,
-        mimeType: mimeType == null || mimeType.isEmpty ? null : mimeType,
+        mimeType: mimeType,
       ),
       recovered,
+      imagePixels,
     );
   }
 
@@ -864,4 +1388,12 @@ class _StorageList<T> {
 
   final List<T> values;
   final bool recovered;
+}
+
+class _NormalizedAttachment {
+  const _NormalizedAttachment(this.value, this.recovered, this.imagePixels);
+
+  final WorkAttachment value;
+  final bool recovered;
+  final int imagePixels;
 }

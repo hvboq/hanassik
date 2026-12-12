@@ -1,16 +1,21 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_picker/src/platform/file_picker_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hanassik/hanassik_store.dart';
 import 'package:hanassik/main.dart';
 import 'package:hanassik/home_screen.dart';
 import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class TestFilePicker extends FilePickerPlatform {
+  TestFilePicker([this.files]);
+
+  final List<PlatformFile>? files;
   bool? requestedStream;
   bool? requestedMultiple;
 
@@ -31,10 +36,16 @@ class TestFilePicker extends FilePickerPlatform {
   }) async {
     requestedStream = withReadStream && !withData;
     requestedMultiple = allowMultiple;
-    return FilePickerResult([
-      PlatformFile(
-          name: 'sample.txt', size: 3, readStream: Stream.value([1, 2, 3])),
-    ]);
+    return FilePickerResult(
+      files ??
+          [
+            PlatformFile(
+              name: 'sample.txt',
+              size: 3,
+              readStream: Stream.value([1, 2, 3]),
+            ),
+          ],
+    );
   }
 
   @override
@@ -73,6 +84,106 @@ void main() {
     expect(picker.requestedStream, isTrue);
     expect(picker.requestedMultiple, isTrue);
     expect(find.text('sample.txt'), findsOneWidget);
+  });
+
+  testWidgets(
+      'rejects oversized streams, image dimension bombs, and spoofed image extensions',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var oversizedChunksRead = 0;
+    var excessStreamRead = false;
+    Stream<List<int>> oversizedStream() async* {
+      final chunk = List<int>.filled(512 * 1024, 65);
+      for (var i = 0; i < 10; i++) {
+        oversizedChunksRead++;
+        yield chunk;
+      }
+    }
+
+    Stream<List<int>> excessStream() async* {
+      excessStreamRead = true;
+      yield [1, 2, 3];
+    }
+
+    final bombPng = BytesBuilder()
+      ..add([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+      ..add([0, 0, 0, 13])
+      ..add(ascii.encode('IHDR'))
+      ..add((ByteData(13)
+            ..setUint32(0, 5000, Endian.big)
+            ..setUint32(4, 5000, Endian.big))
+          .buffer
+          .asUint8List())
+      ..add([0, 0, 0, 0]);
+
+    final previous = FilePickerPlatform.instance;
+    final picker = TestFilePicker([
+      PlatformFile(
+        name: 'oversized.bin',
+        size: 100, // Deliberately understated metadata to exercise stream cap
+        readStream: oversizedStream(),
+      ),
+      PlatformFile(
+        name: 'bomb.png',
+        size: bombPng.length,
+        readStream: Stream.value(bombPng.takeBytes()),
+      ),
+      PlatformFile(
+        name: 'fake.png',
+        size: 5,
+        readStream: Stream.value(utf8.encode('hello')),
+      ),
+      PlatformFile(
+        name: 'ok1.txt',
+        size: 3,
+        readStream: Stream.value([1, 2, 3]),
+      ),
+      PlatformFile(
+        name: 'ok2.txt',
+        size: 3,
+        readStream: Stream.value([4, 5, 6]),
+      ),
+      PlatformFile(
+        name: 'sixth-excess.txt',
+        size: 3,
+        readStream: excessStream(),
+      ),
+    ]);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    // Stream stopped once > 2 MiB (5 chunks of 512 KiB = 2.5 MiB), not all 10.
+    expect(oversizedChunksRead, lessThanOrEqualTo(5));
+    // 6th file beyond maxAttachmentsPerRun (5) was never streamed.
+    expect(excessStreamRead, isFalse);
+    // Oversized stream and PNG dimension bomb were rejected before persistence.
+    expect(find.text('oversized.bin'), findsNothing);
+    expect(find.text('bomb.png'), findsNothing);
+    // Spoofed fake.png is kept only as a non-image file tile (never decoded).
+    expect(find.text('fake.png'), findsOneWidget);
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.byIcon(Icons.image_outlined), findsNothing);
+    expect(
+      find.byIcon(Icons.insert_drive_file_outlined),
+      findsNWidgets(3),
+    );
+    expect(HanassikStore.maxAttachmentsPerRun, 5);
   });
 
   testWidgets(

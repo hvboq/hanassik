@@ -398,6 +398,8 @@ class RunsView extends StatelessWidget {
 
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
+      var remainingImagePixels = HanassikStore.maxImagePixelsPerRun -
+          HanassikStore.runImagePixelCount(run.attachments);
       for (final file in result.files.take(remainingSlots)) {
         if (file.size > HanassikStore.maxAttachmentBytes ||
             file.readStream == null) {
@@ -418,13 +420,26 @@ class RunsView extends StatelessWidget {
           continue;
         }
         final bytes = buffer.takeBytes();
+        final inspection = HanassikStore.inspectImageBytes(bytes);
+        final String? mimeType;
+        if (inspection.isRecognizedImage) {
+          if (!inspection.isValid ||
+              inspection.pixelCount > remainingImagePixels) {
+            skippedCount++;
+            continue;
+          }
+          mimeType = inspection.mimeType;
+          remainingImagePixels -= inspection.pixelCount;
+        } else {
+          mimeType = _guessNonImageMimeType(file.name);
+        }
 
         attachments.add(
           WorkAttachment(
             id: _newAttachmentId(),
             name: file.name,
             dataBase64: base64Encode(bytes),
-            mimeType: _guessMimeType(file.name),
+            mimeType: mimeType,
           ),
         );
       }
@@ -761,7 +776,9 @@ class _AttachmentTileState extends State<AttachmentTile> {
   @override
   void didUpdateWidget(AttachmentTile oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.attachment != widget.attachment) {
+    if (oldWidget.attachment.id != widget.attachment.id ||
+        oldWidget.attachment.dataBase64 != widget.attachment.dataBase64 ||
+        oldWidget.attachment.mimeType != widget.attachment.mimeType) {
       _preview?.dispose();
       _preview = null;
       _loadPreview();
@@ -770,24 +787,41 @@ class _AttachmentTileState extends State<AttachmentTile> {
 
   void _loadPreview() {
     final generation = ++_generation;
-    if (!widget.attachment.isImage) return;
+    if (!widget.attachment.isImage) {
+      return;
+    }
     final attachment = widget.attachment;
     _decodeQueue = _decodeQueue.then((_) async {
-      if (!mounted || generation != _generation) return;
+      if (!mounted || generation != _generation) {
+        return;
+      }
       ui.ImmutableBuffer? buffer;
       ui.ImageDescriptor? descriptor;
       ui.Codec? codec;
       try {
-        buffer = await ui.ImmutableBuffer.fromUint8List(attachment.bytes);
+        final bytes = attachment.bytes;
+        final inspection = HanassikStore.inspectImageBytes(bytes);
+        if (!inspection.isValid) {
+          return;
+        }
+        buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
         descriptor = await ui.ImageDescriptor.encoded(buffer);
         final width = descriptor.width;
         final height = descriptor.height;
         if (width <= 0 ||
             height <= 0 ||
-            width > 4096 ||
-            height > 4096 ||
-            width * height > 16000000) return;
-        final scale = math.min(1.0, math.min(396 / width, 258 / height));
+            width > HanassikStore.maxImageDimension ||
+            height > HanassikStore.maxImageDimension ||
+            width * height > HanassikStore.maxImagePixels) {
+          return;
+        }
+        final scale = math.min(
+          1.0,
+          math.min(
+            HanassikStore.maxPreviewWidth / width,
+            HanassikStore.maxPreviewHeight / height,
+          ),
+        );
         codec = await descriptor.instantiateCodec(
           targetWidth: math.max(1, (width * scale).round()),
           targetHeight: math.max(1, (height * scale).round()),
@@ -795,8 +829,8 @@ class _AttachmentTileState extends State<AttachmentTile> {
         final image = (await codec.getNextFrame()).image;
         if (!mounted ||
             generation != _generation ||
-            image.width > 396 ||
-            image.height > 258) {
+            image.width > HanassikStore.maxPreviewWidth ||
+            image.height > HanassikStore.maxPreviewHeight) {
           image.dispose();
         } else {
           setState(() => _preview = image);
@@ -1673,15 +1707,9 @@ String _formatDateTime(DateTime value) {
 
 String _newAttachmentId() => DateTime.now().microsecondsSinceEpoch.toString();
 
-String? _guessMimeType(String fileName) {
+String? _guessNonImageMimeType(String fileName) {
   final extension = fileName.split('.').last.toLowerCase();
   return switch (extension) {
-    'jpg' || 'jpeg' => 'image/jpeg',
-    'png' => 'image/png',
-    'gif' => 'image/gif',
-    'webp' => 'image/webp',
-    'bmp' => 'image/bmp',
-    'heic' => 'image/heic',
     'pdf' => 'application/pdf',
     'txt' => 'text/plain',
     'csv' => 'text/csv',

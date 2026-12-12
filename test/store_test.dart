@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanassik/hanassik_store.dart';
@@ -7,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 const _templatesKey = 'hanassik.templates';
 const _runsKey = 'hanassik.runs';
+const _oneByOnePngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -332,7 +335,7 @@ void main() {
         WorkAttachment(
           id: 'image',
           name: '  현장 사진.png  ',
-          dataBase64: base64Encode([1, 2, 3]),
+          dataBase64: _oneByOnePngBase64,
           mimeType: ' image/png ',
         ),
         WorkAttachment(
@@ -409,8 +412,20 @@ void main() {
             {
               'id': 'valid',
               'name': '사진.jpg',
-              'dataBase64': base64Encode([1, 2, 3]),
+              'dataBase64': base64Encode(_minimalJpeg(1, 1)),
               'mimeType': 'image/jpeg',
+            },
+            {
+              'id': 'spoofed-image',
+              'name': 'fake.png',
+              'dataBase64': base64Encode([1, 2, 3]),
+              'mimeType': 'image/png',
+            },
+            {
+              'id': 'huge-png',
+              'name': 'bomb.png',
+              'dataBase64': base64Encode(_minimalPng(5000, 1)),
+              'mimeType': 'image/png',
             },
             {
               'id': 'broken',
@@ -432,6 +447,118 @@ void main() {
 
     expect(removed, isTrue);
     expect(store.runs.single.attachments, isEmpty);
+  });
+
+  test('inspectImageBytes validates headers, dimensions, animation, and types',
+      () {
+    final validPng = HanassikStore.inspectImageBytes(_minimalPng(100, 200));
+    expect(validPng.isValid, isTrue);
+    expect(validPng.mimeType, 'image/png');
+    expect(validPng.pixelCount, 20000);
+
+    expect(
+        HanassikStore.inspectImageBytes(_minimalPng(4097, 1)).isValid, isFalse);
+    expect(HanassikStore.inspectImageBytes(_minimalPng(4096, 4096)).isValid,
+        isFalse);
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalPng(10, 10, apngFrames: HanassikStore.maxImageFrames + 1),
+      ).isValid,
+      isFalse,
+    );
+
+    final validJpeg = HanassikStore.inspectImageBytes(_minimalJpeg(640, 480));
+    expect(validJpeg.isValid, isTrue);
+    expect(validJpeg.mimeType, 'image/jpeg');
+    expect(HanassikStore.inspectImageBytes(_minimalJpeg(5000, 10)).isValid,
+        isFalse);
+
+    final validGif =
+        HanassikStore.inspectImageBytes(_minimalGif(10, 10, frames: 2));
+    expect(validGif.isValid, isTrue);
+    expect(validGif.mimeType, 'image/gif');
+    expect(validGif.frameCount, 2);
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalGif(10, 10, frames: HanassikStore.maxImageFrames + 1),
+      ).isValid,
+      isFalse,
+    );
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalGif(10, 10, frames: 2, delayCs: 1000),
+      ).isValid,
+      isFalse,
+    );
+
+    final validWebp = HanassikStore.inspectImageBytes(_minimalWebpVp8l(32, 16));
+    expect(validWebp.isValid, isTrue);
+    expect(validWebp.mimeType, 'image/webp');
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalAnimatedWebp(10, 10, frames: HanassikStore.maxImageFrames + 1),
+      ).isValid,
+      isFalse,
+    );
+
+    final validBmp = HanassikStore.inspectImageBytes(_minimalBmp(16, 16));
+    expect(validBmp.isValid, isTrue);
+    expect(validBmp.mimeType, 'image/bmp');
+    expect(
+        HanassikStore.inspectImageBytes(_minimalBmp(5000, 1)).isValid, isFalse);
+
+    final plainText =
+        HanassikStore.inspectImageBytes(Uint8List.fromList(utf8.encode('hi')));
+    expect(plainText.isRecognizedImage, isFalse);
+    expect(plainText.isValid, isFalse);
+  });
+
+  test('addAttachments enforces image validation and per-run pixel budget',
+      () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 'img-budget', title: '이미지 제한', steps: ['확인']),
+    );
+    final runId = store.runs.single.id;
+
+    // 4000x4000 = 16M pixels; two fit within 32M per-run budget, third is rejected.
+    final bigValidPng = base64Encode(_minimalPng(4000, 4000));
+    final saved = await store.addAttachments(runId, [
+      WorkAttachment(
+        id: 'spoof',
+        name: 'spoof.png',
+        dataBase64: base64Encode([1, 2, 3]),
+        mimeType: 'image/png',
+      ),
+      WorkAttachment(
+        id: 'mislabeled',
+        name: 'actually-png.jpg',
+        dataBase64: bigValidPng,
+        mimeType: 'image/jpeg',
+      ),
+      WorkAttachment(
+        id: 'second',
+        name: 'second.png',
+        dataBase64: bigValidPng,
+        mimeType: 'image/png',
+      ),
+      WorkAttachment(
+        id: 'third-over-budget',
+        name: 'third.png',
+        dataBase64: _oneByOnePngBase64,
+        mimeType: 'image/png',
+      ),
+    ]);
+
+    expect(saved, isTrue);
+    expect(store.runs.single.attachments, hasLength(2));
+    expect(store.runs.single.attachments.first.id, 'mislabeled');
+    expect(store.runs.single.attachments.first.mimeType, 'image/png');
+    expect(
+      store.runs.single.attachments.any((a) => a.id == 'third-over-budget'),
+      isFalse,
+    );
   });
 
   test('WorkRun exposes remaining count and next unchecked step', () {
@@ -457,4 +584,150 @@ void main() {
 
 String _repeat(String value, int count) {
   return List<String>.filled(count, value).join();
+}
+
+Uint8List _minimalPng(int width, int height, {int? apngFrames}) {
+  final builder = BytesBuilder()
+    ..add([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+  final ihdr = ByteData(13)
+    ..setUint32(0, width, Endian.big)
+    ..setUint32(4, height, Endian.big)
+    ..setUint8(8, 8)
+    ..setUint8(9, 2);
+  _addPngChunk(builder, 'IHDR', ihdr.buffer.asUint8List());
+  if (apngFrames != null) {
+    final actl = ByteData(8)
+      ..setUint32(0, apngFrames, Endian.big)
+      ..setUint32(4, 0, Endian.big);
+    _addPngChunk(builder, 'acTL', actl.buffer.asUint8List());
+  }
+  _addPngChunk(builder, 'IEND', const []);
+  return builder.takeBytes();
+}
+
+void _addPngChunk(BytesBuilder builder, String type, List<int> data) {
+  final header = ByteData(4)..setUint32(0, data.length, Endian.big);
+  builder
+    ..add(header.buffer.asUint8List())
+    ..add(ascii.encode(type))
+    ..add(data)
+    ..add(const [0, 0, 0, 0]);
+}
+
+Uint8List _minimalJpeg(int width, int height) {
+  final sof = ByteData(13)
+    ..setUint8(0, 0xFF)
+    ..setUint8(1, 0xC0)
+    ..setUint16(2, 11, Endian.big)
+    ..setUint8(4, 8)
+    ..setUint16(5, height, Endian.big)
+    ..setUint16(7, width, Endian.big)
+    ..setUint8(9, 1)
+    ..setUint8(10, 1)
+    ..setUint8(11, 0x11)
+    ..setUint8(12, 0);
+  return Uint8List.fromList([
+    0xFF,
+    0xD8,
+    ...sof.buffer.asUint8List(),
+    0xFF,
+    0xD9,
+  ]);
+}
+
+Uint8List _minimalGif(
+  int width,
+  int height, {
+  int frames = 1,
+  int delayCs = 10,
+}) {
+  final builder = BytesBuilder()..add(ascii.encode('GIF89a'));
+  final lsd = ByteData(7)
+    ..setUint16(0, width, Endian.little)
+    ..setUint16(2, height, Endian.little);
+  builder.add(lsd.buffer.asUint8List());
+  for (var i = 0; i < frames; i++) {
+    final gce = ByteData(8)
+      ..setUint8(0, 0x21)
+      ..setUint8(1, 0xF9)
+      ..setUint8(2, 4)
+      ..setUint8(3, 0)
+      ..setUint16(4, delayCs, Endian.little)
+      ..setUint8(6, 0)
+      ..setUint8(7, 0);
+    builder.add(gce.buffer.asUint8List());
+    final desc = ByteData(10)
+      ..setUint8(0, 0x2C)
+      ..setUint16(5, width, Endian.little)
+      ..setUint16(7, height, Endian.little);
+    builder
+      ..add(desc.buffer.asUint8List())
+      ..add(const [2, 2, 0x4C, 0x01, 0]);
+  }
+  builder.addByte(0x3B);
+  return builder.takeBytes();
+}
+
+Uint8List _minimalWebpVp8l(int width, int height) {
+  final bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14);
+  final payload = ByteData(5)
+    ..setUint8(0, 0x2F)
+    ..setUint32(1, bits, Endian.little);
+  final bytes = BytesBuilder()
+    ..add(ascii.encode('RIFF'))
+    ..add((ByteData(4)..setUint32(0, 17, Endian.little)).buffer.asUint8List())
+    ..add(ascii.encode('WEBP'))
+    ..add(ascii.encode('VP8L'))
+    ..add((ByteData(4)..setUint32(0, 5, Endian.little)).buffer.asUint8List())
+    ..add(payload.buffer.asUint8List());
+  return bytes.takeBytes();
+}
+
+Uint8List _minimalAnimatedWebp(int width, int height, {required int frames}) {
+  final body = BytesBuilder()
+    ..add(ascii.encode('WEBP'))
+    ..add(ascii.encode('VP8X'))
+    ..add((ByteData(4)..setUint32(0, 10, Endian.little)).buffer.asUint8List())
+    ..add([
+      0x02,
+      0,
+      0,
+      0,
+      (width - 1) & 0xFF,
+      ((width - 1) >> 8) & 0xFF,
+      ((width - 1) >> 16) & 0xFF,
+      (height - 1) & 0xFF,
+      ((height - 1) >> 8) & 0xFF,
+      ((height - 1) >> 16) & 0xFF,
+    ]);
+  for (var i = 0; i < frames; i++) {
+    body
+      ..add(ascii.encode('ANMF'))
+      ..add((ByteData(4)..setUint32(0, 16, Endian.little)).buffer.asUint8List())
+      ..add(List<int>.filled(16, 0));
+  }
+  final bodyBytes = body.takeBytes();
+  return (BytesBuilder()
+        ..add(ascii.encode('RIFF'))
+        ..add(
+          (ByteData(4)..setUint32(0, bodyBytes.length, Endian.little))
+              .buffer
+              .asUint8List(),
+        )
+        ..add(bodyBytes))
+      .takeBytes();
+}
+
+Uint8List _minimalBmp(int width, int height) {
+  final header = ByteData(54)
+    ..setUint8(0, 0x42)
+    ..setUint8(1, 0x4D)
+    ..setUint32(2, 54, Endian.little)
+    ..setUint32(10, 54, Endian.little)
+    ..setUint32(14, 40, Endian.little)
+    ..setInt32(18, width, Endian.little)
+    ..setInt32(22, height, Endian.little)
+    ..setUint16(26, 1, Endian.little)
+    ..setUint16(28, 24, Endian.little);
+  return header.buffer.asUint8List();
 }
