@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import 'attachment_guard.dart';
@@ -1373,11 +1374,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
           key: _formKey,
           child: ReorderableListView(
             buildDefaultDragHandles: false,
-            onReorder: (oldIndex, newIndex) {
+            onReorderItem: (oldIndex, newIndex) {
               setState(() {
-                if (oldIndex < newIndex) {
-                  newIndex -= 1;
-                }
                 final item = _stepControllers.removeAt(oldIndex);
                 _stepControllers.insert(newIndex, item);
               });
