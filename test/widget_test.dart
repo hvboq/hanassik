@@ -632,4 +632,90 @@ void main() {
 
     expect(find.text('저장된 템플릿이 없습니다'), findsOneWidget);
   });
+
+  testWidgets(
+      'sanitizes picked attachment names, rejects pure traversal, and keeps SVG/HTML/fake PDF non-image',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var dotDotStreamRead = false;
+    Stream<List<int>> dotDotStream() async* {
+      dotDotStreamRead = true;
+      yield [1, 2, 3];
+    }
+
+    final previous = FilePickerPlatform.instance;
+    final picker = TestFilePicker([
+      PlatformFile(
+        name: '..',
+        size: 3,
+        readStream: dotDotStream(),
+      ),
+      PlatformFile(
+        name: '../../etc/passwd',
+        size: 4,
+        readStream: Stream.value(utf8.encode('test')),
+      ),
+      PlatformFile(
+        name: 'vector\u202E.svg',
+        size: 26,
+        readStream: Stream.value(utf8.encode('<svg onload=alert(1)></svg>')),
+      ),
+      PlatformFile(
+        name: 'fake.pdf',
+        size: 20,
+        readStream: Stream.value(utf8.encode('<html>not-pdf</html>')),
+      ),
+      PlatformFile(
+        name: 'real.pdf',
+        size: 9,
+        readStream: Stream.value(utf8.encode('%PDF-1.7\n')),
+      ),
+    ]);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(dotDotStreamRead, isFalse);
+    expect(find.text('..'), findsNothing);
+    expect(find.text('../../etc/passwd'), findsNothing);
+    expect(find.text('passwd'), findsOneWidget);
+    expect(find.text('vector.svg'), findsOneWidget);
+    expect(find.text('fake.pdf'), findsOneWidget);
+    expect(find.text('real.pdf'), findsOneWidget);
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.byIcon(Icons.image_outlined), findsNothing);
+    expect(
+      find.byIcon(Icons.insert_drive_file_outlined),
+      findsNWidgets(4),
+    );
+
+    final preferences = await SharedPreferences.getInstance();
+    final savedRuns =
+        jsonDecode(preferences.getString('hanassik.runs')!) as List;
+    final savedAttachments =
+        (savedRuns.single as Map<String, dynamic>)['attachments'] as List;
+    final mimeByName = {
+      for (final item in savedAttachments.cast<Map<String, dynamic>>())
+        item['name'] as String: item['mimeType'],
+    };
+    expect(mimeByName['passwd'], isNull);
+    expect(mimeByName['vector.svg'], isNull);
+    expect(mimeByName['fake.pdf'], isNull);
+    expect(mimeByName['real.pdf'], 'application/pdf');
+  });
 }

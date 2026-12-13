@@ -618,6 +618,244 @@ void main() {
     expect(doneRun.remainingCount, 0);
     expect(doneRun.nextUncheckedIndex, isNull);
   });
+
+  test('load bounds JSON depth, object field count, list scan, and ID length',
+      () async {
+    final deeplyNested = '${'[' * 2000}${']' * 2000}';
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: deeplyNested,
+      _runsKey: deeplyNested,
+    });
+
+    final nestedStore = await HanassikStore.load();
+    expect(nestedStore.recoveredFromStorage, isTrue);
+    expect(nestedStore.templates, isEmpty);
+    expect(nestedStore.runs, isEmpty);
+
+    final bloatedObject = <String, dynamic>{
+      'id': 'bloated',
+      'title': '과다 필드',
+      'steps': ['단계'],
+      for (var i = 0; i < HanassikStore.maxJsonObjectFields + 5; i++)
+        'extra_$i': i,
+    };
+    const bracketTitle = '[[[[[[[[[[[[[[[[[[[[제목]]]]]]]]]]]]]]]]]]]]';
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: jsonEncode([
+        bloatedObject,
+        {
+          'id': 'x' * (HanassikStore.maxIdLength + 10),
+          'title': bracketTitle,
+          'steps': ['단계\u202E1'],
+        },
+        for (var i = 0; i < HanassikStore.maxDecodedListItems + 20; i++)
+          'invalid-$i',
+      ]),
+      _runsKey: '[]',
+    });
+
+    final store = await HanassikStore.load();
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.templates, hasLength(1));
+    expect(store.templates.single.title, bracketTitle);
+    expect(store.templates.single.steps, ['단계1']);
+    expect(
+      store.templates.single.id.length,
+      lessThanOrEqualTo(HanassikStore.maxIdLength),
+    );
+  });
+
+  test('sanitizes attachment names, MIME allowlist, and text hygiene',
+      () async {
+    expect(
+      HanassikStore.sanitizeAttachmentName('../../etc/passwd'),
+      'passwd',
+    );
+    expect(
+      HanassikStore.sanitizeAttachmentName(r'..\Windows\System32\cmd.exe'),
+      'cmd.exe',
+    );
+    expect(
+      HanassikStore.sanitizeAttachmentName('invoice_\u202Egnp.exe'),
+      'invoice_gnp.exe',
+    );
+    expect(
+      HanassikStore.sanitizeAttachmentName('evil.exe\x00.png'),
+      'evil.exe.png',
+    );
+    expect(HanassikStore.sanitizeAttachmentName('..'), isNull);
+    expect(HanassikStore.sanitizeAttachmentName('.'), isNull);
+    expect(HanassikStore.sanitizeAttachmentName('folder/..'), isNull);
+    expect(HanassikStore.sanitizeAttachmentName('folder/'), isNull);
+    expect(HanassikStore.sanitizeAttachmentName('\x00\u202E'), isNull);
+
+    final svgBytes = Uint8List.fromList(utf8.encode('<svg><script/></svg>'));
+    final htmlBytes = Uint8List.fromList(utf8.encode('<html><script/></html>'));
+    final pdfBytes = Uint8List.fromList(utf8.encode('%PDF-1.7\n'));
+
+    expect(HanassikStore.detectNonImageMimeType('fake.pdf', htmlBytes), isNull);
+    expect(
+      HanassikStore.detectNonImageMimeType('real.pdf', pdfBytes),
+      'application/pdf',
+    );
+    expect(HanassikStore.detectNonImageMimeType('evil.svg', svgBytes), isNull);
+    expect(
+      HanassikStore.detectNonImageMimeType('evil.html', htmlBytes),
+      isNull,
+    );
+
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'run-1',
+          'title': '업무\u202E제목\x00',
+          'templateTitle': '템플릿',
+          'note': '첫째 줄\r\n둘째 줄\x00\u202E',
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'svg-rejected',
+              'name': 'vector.svg',
+              'dataBase64': base64Encode(svgBytes),
+              'mimeType': 'IMAGE/SVG+XML',
+            },
+            {
+              'id': 'traversal-rejected',
+              'name': '../..',
+              'dataBase64': base64Encode([1, 2, 3]),
+              'mimeType': 'text/plain',
+            },
+            {
+              'id': 'html-stripped',
+              'name': '../../report.html',
+              'dataBase64': base64Encode(htmlBytes),
+              'mimeType': 'text/html',
+            },
+            {
+              'id': 'fake-pdf-stripped',
+              'name': 'fake.pdf',
+              'dataBase64': base64Encode(htmlBytes),
+              'mimeType': 'application/pdf',
+            },
+            {
+              'id': 'real-pdf-kept',
+              'name': 'real.pdf',
+              'dataBase64': base64Encode(pdfBytes),
+              'mimeType': 'APPLICATION/PDF',
+            },
+            {
+              'id': 'upper-png-normalized',
+              'name': 'photo.png',
+              'dataBase64': _oneByOnePngBase64,
+              'mimeType': 'IMAGE/PNG',
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+    expect(store.recoveredFromStorage, isTrue);
+    final run = store.runs.single;
+    expect(run.title, '업무제목');
+    expect(run.note, '첫째 줄\n둘째 줄');
+    expect(run.attachments.map((a) => a.id), [
+      'html-stripped',
+      'fake-pdf-stripped',
+      'real-pdf-kept',
+      'upper-png-normalized',
+    ]);
+    expect(run.attachments[0].name, 'report.html');
+    expect(run.attachments[0].mimeType, isNull);
+    expect(run.attachments[1].mimeType, isNull);
+    expect(run.attachments[2].mimeType, 'application/pdf');
+    expect(run.attachments[3].mimeType, 'image/png');
+  });
+
+  test('inspectImageBytes blocks malformed header and animation bypasses', () {
+    // 1. PNG with >512 ancillary chunks smuggling acTL past scan cap
+    final smuggledApng = BytesBuilder()
+      ..add([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    final ihdr = ByteData(13)
+      ..setUint32(0, 10, Endian.big)
+      ..setUint32(4, 10, Endian.big)
+      ..setUint8(8, 8)
+      ..setUint8(9, 2);
+    _addPngChunk(smuggledApng, 'IHDR', ihdr.buffer.asUint8List());
+    for (var i = 0; i < 515; i++) {
+      _addPngChunk(smuggledApng, 'tEXt', const []);
+    }
+    final hugeActl = ByteData(8)
+      ..setUint32(0, 999, Endian.big)
+      ..setUint32(4, 0, Endian.big);
+    _addPngChunk(smuggledApng, 'acTL', hugeActl.buffer.asUint8List());
+    _addPngChunk(smuggledApng, 'IEND', const []);
+    expect(
+      HanassikStore.inspectImageBytes(smuggledApng.takeBytes()).isValid,
+      isFalse,
+    );
+
+    // 2. PNG with fcTL frame larger than IHDR canvas
+    final badFctlPng = BytesBuilder()
+      ..add([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    _addPngChunk(badFctlPng, 'IHDR', ihdr.buffer.asUint8List());
+    final oneFrameActl = ByteData(8)
+      ..setUint32(0, 1, Endian.big)
+      ..setUint32(4, 0, Endian.big);
+    _addPngChunk(badFctlPng, 'acTL', oneFrameActl.buffer.asUint8List());
+    final oversizedFctl = ByteData(26)
+      ..setUint32(4, 20, Endian.big)
+      ..setUint32(8, 10, Endian.big);
+    _addPngChunk(badFctlPng, 'fcTL', oversizedFctl.buffer.asUint8List());
+    _addPngChunk(badFctlPng, 'IEND', const []);
+    expect(
+      HanassikStore.inspectImageBytes(badFctlPng.takeBytes()).isValid,
+      isFalse,
+    );
+
+    // 3. Truncated PNG missing IDAT/IEND
+    final truncatedPng = BytesBuilder()
+      ..add([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    _addPngChunk(truncatedPng, 'IHDR', ihdr.buffer.asUint8List());
+    expect(
+      HanassikStore.inspectImageBytes(truncatedPng.takeBytes()).isValid,
+      isFalse,
+    );
+
+    // 4. JPEG with non-0xFF garbage before SOF
+    final badJpeg = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xE0,
+      0x00,
+      0x02,
+      0x41, // Stray garbage byte instead of 0xFF marker
+      ..._minimalJpeg(10, 10).sublist(2),
+    ]);
+    expect(HanassikStore.inspectImageBytes(badJpeg).isValid, isFalse);
+
+    // 5. WebP VP8X with animation flag cleared smuggling ANMF chunk
+    final smuggledWebp = _minimalAnimatedWebp(10, 10, frames: 2);
+    smuggledWebp[20] = 0x00; // Clear animation flag
+    expect(HanassikStore.inspectImageBytes(smuggledWebp).isValid, isFalse);
+
+    // 6. WebP VP8X animated with oversized ANMF frame dimensions (5000x10)
+    final bombAnmfWebp = _minimalAnimatedWebp(10, 10, frames: 1);
+    const anmfPayloadStart = 30 + 8;
+    const hugeFrameWidth = 5000 - 1;
+    bombAnmfWebp[anmfPayloadStart + 6] = hugeFrameWidth & 0xFF;
+    bombAnmfWebp[anmfPayloadStart + 7] = (hugeFrameWidth >> 8) & 0xFF;
+    bombAnmfWebp[anmfPayloadStart + 8] = (hugeFrameWidth >> 16) & 0xFF;
+    expect(HanassikStore.inspectImageBytes(bombAnmfWebp).isValid, isFalse);
+
+    // 7. Truncated BMP claiming 40-byte DIB header in 30 bytes
+    final truncatedBmp = _minimalBmp(16, 16).sublist(0, 30);
+    expect(HanassikStore.inspectImageBytes(truncatedBmp).isValid, isFalse);
+  });
 }
 
 String _repeat(String value, int count) {

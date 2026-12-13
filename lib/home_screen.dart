@@ -413,7 +413,10 @@ class RunsView extends StatelessWidget {
       var remainingImagePixels = HanassikStore.maxImagePixelsPerRun -
           HanassikStore.runImagePixelCount(run.attachments);
       for (final file in result.files.take(remainingSlots)) {
-        if (file.size > HanassikStore.maxAttachmentBytes ||
+        final sanitizedName = HanassikStore.sanitizeAttachmentName(file.name);
+        if (sanitizedName == null ||
+            file.size < 0 ||
+            file.size > HanassikStore.maxAttachmentBytes ||
             file.readStream == null) {
           skippedCount++;
           continue;
@@ -443,13 +446,13 @@ class RunsView extends StatelessWidget {
           mimeType = inspection.mimeType;
           remainingImagePixels -= inspection.pixelCount;
         } else {
-          mimeType = _guessNonImageMimeType(file.name);
+          mimeType = HanassikStore.detectNonImageMimeType(sanitizedName, bytes);
         }
 
         attachments.add(
           WorkAttachment(
-            id: _newAttachmentId(),
-            name: file.name,
+            id: HanassikStore.newId(),
+            name: sanitizedName,
             dataBase64: base64Encode(bytes),
             mimeType: mimeType,
           ),
@@ -1724,20 +1727,4 @@ Future<void> _clearPickerTemporaryFiles() async {
   } on Object {
     // The operating system can still evict the temporary cache.
   }
-}
-
-String _newAttachmentId() => DateTime.now().microsecondsSinceEpoch.toString();
-
-String? _guessNonImageMimeType(String fileName) {
-  final dotIndex = fileName.lastIndexOf('.');
-  if (dotIndex <= 0 || dotIndex == fileName.length - 1) {
-    return null;
-  }
-  final extension = fileName.substring(dotIndex + 1).toLowerCase();
-  return switch (extension) {
-    'pdf' => 'application/pdf',
-    'txt' => 'text/plain',
-    'csv' => 'text/csv',
-    _ => null,
-  };
 }
