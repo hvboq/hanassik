@@ -117,7 +117,9 @@ mise run build:android:debug
 ```
 
 Do not distribute debug APKs. Configure a release keystore and Play/App Bundle
-signing separately before any production distribution.
+signing separately before any production distribution. Release builds require an
+untracked `android/key.properties` containing `storeFile`, `storePassword`,
+`keyAlias`, and `keyPassword`. `storeFile` is resolved relative to `android/app`.
 
 Run checks with:
 
@@ -136,10 +138,10 @@ flutter test
 For a browser smoke check:
 
 ```sh
-flutter run -d web-server --web-hostname 0.0.0.0 --web-port 3000
+flutter run -d web-server --web-hostname 127.0.0.1 --web-port 3000
 ```
 
-Then open `http://0.0.0.0:3000/` and inspect the visible rendering. Flutter web
+Then open `http://127.0.0.1:3000/` and inspect the visible rendering. Flutter web
 may not expose useful app text through the browser accessibility tree.
 
 ## License

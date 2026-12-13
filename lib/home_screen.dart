@@ -1,6 +1,8 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'hanassik_store.dart';
@@ -383,9 +385,10 @@ class RunsView extends StatelessWidget {
     }
 
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final result = await FilePicker.pickFiles(
         allowMultiple: true,
-        withData: true,
+        withData: false,
+        withReadStream: true,
       );
       if (result == null || result.files.isEmpty) {
         return;
@@ -394,13 +397,25 @@ class RunsView extends StatelessWidget {
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
       for (final file in result.files.take(remainingSlots)) {
-        final bytes = file.bytes;
-        if (bytes == null ||
-            bytes.isEmpty ||
-            bytes.lengthInBytes > HanassikStore.maxAttachmentBytes) {
+        if (file.size > HanassikStore.maxAttachmentBytes ||
+            file.readStream == null) {
           skippedCount++;
           continue;
         }
+        final buffer = BytesBuilder();
+        var tooLarge = false;
+        await for (final chunk in file.readStream!) {
+          if (buffer.length + chunk.length > HanassikStore.maxAttachmentBytes) {
+            tooLarge = true;
+            break;
+          }
+          buffer.add(chunk);
+        }
+        if (tooLarge || buffer.isEmpty) {
+          skippedCount++;
+          continue;
+        }
+        final bytes = buffer.takeBytes();
 
         attachments.add(
           WorkAttachment(
@@ -433,6 +448,14 @@ class RunsView extends StatelessWidget {
     } on Object {
       if (context.mounted) {
         _showError(context, '첨부파일을 선택하지 못했습니다.');
+      }
+    } finally {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        try {
+          await FilePicker.clearTemporaryFiles();
+        } on Object {
+          // The operating system can still evict the temporary cache.
+        }
       }
     }
   }
@@ -740,6 +763,7 @@ class AttachmentTile extends StatelessWidget {
                 ? Image.memory(
                     attachment.bytes,
                     fit: BoxFit.cover,
+                    cacheHeight: 258,
                     errorBuilder: (context, _, __) =>
                         const Icon(Icons.broken_image_outlined),
                   )

@@ -340,6 +340,14 @@ void main() {
           name: '빈 파일',
           dataBase64: '',
         ),
+        WorkAttachment(
+          id: 'oversized',
+          name: 'large.bin',
+          dataBase64: base64Encode(List.filled(
+            HanassikStore.maxAttachmentBytes + 1,
+            0,
+          )),
+        ),
         for (var index = 0; index < 10; index++)
           WorkAttachment(
             id: 'extra-$index',
@@ -355,11 +363,35 @@ void main() {
         hasLength(HanassikStore.maxAttachmentsPerRun));
     expect(store.runs.single.attachments.first.name, '현장 사진.png');
     expect(store.runs.single.attachments.first.mimeType, 'image/png');
+    expect(store.runs.single.attachments.any((item) => item.id == 'oversized'),
+        isFalse);
 
     final savedRuns = jsonDecode(preferences.getString(_runsKey)!) as List;
     expect(savedRuns.single['attachments'], isA<List>());
     expect(savedRuns.single['attachments'],
         hasLength(HanassikStore.maxAttachmentsPerRun));
+  });
+
+  test('attachment total limit preserves existing data', () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 'attached', title: '첨부 업무', steps: ['확인']),
+    );
+    final run = store.runs.single;
+    final existing = WorkAttachment(
+      id: 'existing',
+      name: 'existing.bin',
+      dataBase64: 'A' * HanassikStore.maxTotalAttachmentEncodedBytes,
+    );
+    store.runs[0] = run.copyWith(attachments: [existing]);
+
+    final saved = await store.addAttachments(run.id, [
+      WorkAttachment(id: 'new', name: 'new.txt', dataBase64: 'AA=='),
+    ]);
+
+    expect(saved, isFalse);
+    expect(store.runs.single.attachments.single.id, 'existing');
   });
 
   test('load recovers invalid attachments and removeAttachment deletes one',

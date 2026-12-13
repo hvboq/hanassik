@@ -5,6 +5,14 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def signingProperties = new Properties()
+def signingPropertiesFile = rootProject.file("key.properties")
+if (signingPropertiesFile.exists()) {
+    signingPropertiesFile.withInputStream { signingProperties.load(it) }
+}
+def signingKeys = ["storeFile", "storePassword", "keyAlias", "keyPassword"]
+def hasReleaseSigning = signingKeys.every { signingProperties[it]?.trim() }
+
 android {
     namespace = "com.hanassik.hanassik"
     compileSdk = 35
@@ -30,12 +38,27 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(signingProperties["storeFile"])
+                storePassword signingProperties["storePassword"]
+                keyAlias signingProperties["keyAlias"]
+                keyPassword signingProperties["keyPassword"]
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.debug
+            signingConfig = signingConfigs.release
         }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    if (!hasReleaseSigning && graph.allTasks.any { it.project == project && it.name.matches(/(?i)(assemble|bundle|package).*release.*/) }) {
+        throw new GradleException("Release signing requires android/key.properties with storeFile, storePassword, keyAlias, and keyPassword")
     }
 }
 

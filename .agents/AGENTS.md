@@ -108,10 +108,10 @@ mise run build:android:debug
 Web smoke check:
 
 ```sh
-flutter run -d web-server --web-hostname 0.0.0.0 --web-port 3000
+flutter run -d web-server --web-hostname 127.0.0.1 --web-port 3000
 ```
 
-Then open `http://0.0.0.0:3000/`. Flutter web may not expose useful text in the
+Then open `http://127.0.0.1:3000/`. Flutter web may not expose useful text in the
 accessibility tree; verify with a screenshot or visible rendering if needed.
 
 ## Verification Expectations
