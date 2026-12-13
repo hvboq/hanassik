@@ -47,8 +47,9 @@ prioritize small-screen Android use.
 
 Hanassik is a local-first MVP. On Android, templates, checklist runs, and run
 titles, notes, attachments, timestamps, and checklist state are stored in the
-app's private `shared_preferences` storage. Android cloud backup is disabled in
-the app manifest. This is still not encrypted storage. Do not store secrets,
+app's private `shared_preferences` storage. Android cloud backup and
+device-to-device data extraction are disabled in the app manifest. This is still
+not encrypted storage. Do not store secrets,
 credentials, or sensitive customer information in checklist titles, run notes,
 steps, or attachments.
 

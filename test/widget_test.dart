@@ -13,11 +13,18 @@ import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class TestFilePicker extends FilePickerPlatform {
-  TestFilePicker([this.files]);
+  TestFilePicker([
+    this.files,
+    this.pickFilesError,
+    this.clearTemporaryFilesError,
+  ]);
 
   final List<PlatformFile>? files;
+  final Object? pickFilesError;
+  final Object? clearTemporaryFilesError;
   bool? requestedStream;
   bool? requestedMultiple;
+  int clearTemporaryFilesCount = 0;
 
   @override
   Future<FilePickerResult?> pickFiles({
@@ -36,6 +43,9 @@ class TestFilePicker extends FilePickerPlatform {
   }) async {
     requestedStream = withReadStream && !withData;
     requestedMultiple = allowMultiple;
+    if (pickFilesError != null) {
+      throw pickFilesError!;
+    }
     return FilePickerResult(
       files ??
           [
@@ -49,7 +59,13 @@ class TestFilePicker extends FilePickerPlatform {
   }
 
   @override
-  Future<bool?> clearTemporaryFiles() async => true;
+  Future<bool?> clearTemporaryFiles() async {
+    clearTemporaryFilesCount++;
+    if (clearTemporaryFilesError != null) {
+      throw clearTemporaryFilesError!;
+    }
+    return true;
+  }
 }
 
 void main() {
@@ -83,7 +99,65 @@ void main() {
 
     expect(picker.requestedStream, isTrue);
     expect(picker.requestedMultiple, isTrue);
+    expect(picker.clearTemporaryFilesCount, 1);
     expect(find.text('sample.txt'), findsOneWidget);
+  });
+
+  testWidgets(
+      'clears temporary picker files on picker error, ignores cleanup errors, and cleans up on attachment removal',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final previous = FilePickerPlatform.instance;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    final failingPicker = TestFilePicker(
+      null,
+      StateError('picker failed'),
+    );
+    FilePickerPlatform.instance = failingPicker;
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(failingPicker.clearTemporaryFilesCount, 1);
+    expect(find.text('첨부파일을 선택하지 못했습니다.'), findsOneWidget);
+
+    final cleanupFailurePicker = TestFilePicker(
+      null,
+      null,
+      StateError('clear failed'),
+    );
+    FilePickerPlatform.instance = cleanupFailurePicker;
+
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(cleanupFailurePicker.clearTemporaryFilesCount, 1);
+    expect(find.text('sample.txt'), findsOneWidget);
+
+    final removalPicker = TestFilePicker();
+    FilePickerPlatform.instance = removalPicker;
+
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    await tester.pumpAndSettle();
+
+    expect(removalPicker.clearTemporaryFilesCount, 1);
+    expect(find.text('sample.txt'), findsNothing);
   });
 
   testWidgets(
@@ -183,6 +257,7 @@ void main() {
       find.byIcon(Icons.insert_drive_file_outlined),
       findsNWidgets(3),
     );
+    expect(picker.clearTemporaryFilesCount, 1);
     expect(HanassikStore.maxAttachmentsPerRun, 5);
   });
 

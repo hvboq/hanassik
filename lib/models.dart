@@ -53,12 +53,13 @@ class WorkAttachment {
     String? name,
     String? dataBase64,
     String? mimeType,
+    bool clearMimeType = false,
   }) {
     return WorkAttachment(
       id: id ?? this.id,
       name: name ?? this.name,
       dataBase64: dataBase64 ?? this.dataBase64,
-      mimeType: mimeType ?? this.mimeType,
+      mimeType: clearMimeType ? null : mimeType ?? this.mimeType,
     );
   }
 

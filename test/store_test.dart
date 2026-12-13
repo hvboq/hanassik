@@ -397,6 +397,44 @@ void main() {
     expect(store.runs.single.attachments.single.id, 'existing');
   });
 
+  test('load enforces total attachment storage budget across runs', () async {
+    final chunkBase64 = base64Encode(Uint8List(2097150));
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        for (var index = 0; index < 11; index++)
+          {
+            'id': 'run-$index',
+            'templateTitle': '첨부 예산 $index',
+            'steps': ['확인'],
+            'checked': [false],
+            'startedAt': '2026-06-24T00:00:00.000Z',
+            'attachments': [
+              {
+                'id': 'att-$index',
+                'name': 'file-$index.bin',
+                'dataBase64': chunkBase64,
+              },
+            ],
+          },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs, hasLength(11));
+    for (var index = 0; index < 10; index++) {
+      expect(store.runs[index].attachments, hasLength(1));
+    }
+    expect(store.runs[10].attachments, isEmpty);
+
+    final cleared = store.runs.first.attachments.single
+        .copyWith(mimeType: 'text/plain')
+        .copyWith(clearMimeType: true);
+    expect(cleared.mimeType, isNull);
+  });
+
   test('load recovers invalid attachments and removeAttachment deletes one',
       () async {
     SharedPreferences.setMockInitialValues({

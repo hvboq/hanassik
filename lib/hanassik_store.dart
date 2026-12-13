@@ -458,18 +458,36 @@ class HanassikStore extends ChangeNotifier {
     var recovered = false;
     final loadedRuns = <WorkRun>[];
     final seenIds = <String>{};
+    var totalAttachmentEncodedBytes = 0;
     for (final item in decoded) {
+      if (loadedRuns.length == maxSavedRuns) {
+        recovered = true;
+        break;
+      }
       final run = _runFromStorage(item, seenIds);
       if (run == null) {
         recovered = true;
         continue;
       }
+      var runValue = run.value;
       recovered = recovered || run.recovered;
-      loadedRuns.add(run.value);
-    }
-    if (loadedRuns.length > maxSavedRuns) {
-      loadedRuns.removeRange(maxSavedRuns, loadedRuns.length);
-      recovered = true;
+      if (runValue.attachments.isNotEmpty) {
+        final boundedAttachments = <WorkAttachment>[];
+        for (final attachment in runValue.attachments) {
+          final nextTotal =
+              totalAttachmentEncodedBytes + attachment.dataBase64.length;
+          if (nextTotal > maxTotalAttachmentEncodedBytes) {
+            recovered = true;
+            continue;
+          }
+          totalAttachmentEncodedBytes = nextTotal;
+          boundedAttachments.add(attachment);
+        }
+        if (boundedAttachments.length != runValue.attachments.length) {
+          runValue = runValue.copyWith(attachments: boundedAttachments);
+        }
+      }
+      loadedRuns.add(runValue);
     }
 
     runs

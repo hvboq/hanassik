@@ -48,8 +48,9 @@ structure, commands, or product constraints change.
     - `maxAttachmentsPerRun = 5`
     - `maxAttachmentBytes = 2 * 1024 * 1024`
     - `maxAttachmentNameLength = 120`
-  - The UI uses `file_picker` with in-memory bytes. Images are previewed with
-    `Image.memory`; other files render as file tiles.
+  - The UI uses `file_picker` read streams with size/image-header bounds and
+    clears temporary picker cache files on mobile. Images render bounded still
+    previews; other files render as file tiles.
 
 ## Storage and Recovery Rules
 
@@ -64,9 +65,12 @@ structure, commands, or product constraints change.
   `recoveredFromStorage` notice behavior.
 - Keep limits centralized in `HanassikStore`; do not scatter magic numbers in
   widgets or tests.
-- Android backup is disabled in `android/app/src/main/AndroidManifest.xml`.
-  Do not re-enable it casually because local data may include customer workflow
-  details or attachment content.
+- Android cloud backup and device-to-device data extraction are disabled in
+  `android/app/src/main/AndroidManifest.xml`,
+  `android/app/src/main/res/xml/full_backup_content.xml`, and
+  `android/app/src/main/res/xml/data_extraction_rules.xml`.
+  Do not re-enable them casually because local data may include customer
+  workflow details or attachment content.
 
 ## UI and UX Constraints
 

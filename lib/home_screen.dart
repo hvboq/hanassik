@@ -232,6 +232,9 @@ class RunsView extends StatelessWidget {
               onDismissed: (_) async {
                 try {
                   await store.deleteRun(run.id);
+                  if (run.attachments.isNotEmpty) {
+                    await _clearPickerTemporaryFiles();
+                  }
                 } on Object {
                   if (context.mounted) {
                     _showError(context, '진행 업무를 삭제하지 못했습니다.');
@@ -291,6 +294,9 @@ class RunsView extends StatelessWidget {
                 onDismissed: (_) async {
                   try {
                     await store.deleteRun(run.id);
+                    if (run.attachments.isNotEmpty) {
+                      await _clearPickerTemporaryFiles();
+                    }
                   } on Object {
                     if (context.mounted) {
                       _showError(context, '진행 업무를 삭제하지 못했습니다.');
@@ -362,7 +368,13 @@ class RunsView extends StatelessWidget {
     }
 
     try {
+      final hadAttachments = store.runs.any(
+        (run) => run.isDone && run.attachments.isNotEmpty,
+      );
       final deletedCount = await store.deleteCompletedRuns();
+      if (hadAttachments && deletedCount > 0) {
+        await _clearPickerTemporaryFiles();
+      }
       if (!context.mounted || deletedCount == 0) {
         return;
       }
@@ -467,13 +479,7 @@ class RunsView extends StatelessWidget {
         _showError(context, '첨부파일을 선택하지 못했습니다.');
       }
     } finally {
-      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-        try {
-          await FilePicker.clearTemporaryFiles();
-        } on Object {
-          // The operating system can still evict the temporary cache.
-        }
-      }
+      await _clearPickerTemporaryFiles();
     }
   }
 
@@ -484,7 +490,9 @@ class RunsView extends StatelessWidget {
   ) async {
     try {
       final removed = await store.removeAttachment(run.id, attachment.id);
-      if (context.mounted && !removed) {
+      if (removed) {
+        await _clearPickerTemporaryFiles();
+      } else if (context.mounted) {
         _showError(context, '첨부파일을 삭제하지 못했습니다.');
       }
     } on Object {
@@ -1705,10 +1713,27 @@ String _formatDateTime(DateTime value) {
       '${twoDigits(value.hour)}:${twoDigits(value.minute)}';
 }
 
+Future<void> _clearPickerTemporaryFiles() async {
+  if (kIsWeb ||
+      (defaultTargetPlatform != TargetPlatform.android &&
+          defaultTargetPlatform != TargetPlatform.iOS)) {
+    return;
+  }
+  try {
+    await FilePicker.clearTemporaryFiles();
+  } on Object {
+    // The operating system can still evict the temporary cache.
+  }
+}
+
 String _newAttachmentId() => DateTime.now().microsecondsSinceEpoch.toString();
 
 String? _guessNonImageMimeType(String fileName) {
-  final extension = fileName.split('.').last.toLowerCase();
+  final dotIndex = fileName.lastIndexOf('.');
+  if (dotIndex <= 0 || dotIndex == fileName.length - 1) {
+    return null;
+  }
+  final extension = fileName.substring(dotIndex + 1).toLowerCase();
   return switch (extension) {
     'pdf' => 'application/pdf',
     'txt' => 'text/plain',
