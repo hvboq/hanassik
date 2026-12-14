@@ -801,4 +801,55 @@ void main() {
     await tester.tap(find.byTooltip('첨부파일 삭제'));
     expect(removed, isTrue);
   });
+
+  testWidgets(
+      'rejects control-only template input and sanitizes run title feedback',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '\u202E\x00',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 1'),
+      '\u202E',
+    );
+    await tester.tap(find.text('저장'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('업무 템플릿 만들기'), findsOneWidget);
+    expect(find.text('템플릿 이름을 입력하세요.'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '정상 템플릿',
+    );
+    await tester.tap(find.text('저장'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('업무 템플릿 만들기'), findsOneWidget);
+    expect(find.text('최소 1개 항목이 필요합니다.'), findsOneWidget);
+
+    Navigator.of(tester.element(find.text('업무 템플릿 만들기'))).pop();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '업무 제목'),
+      '업무\u202E제목',
+    );
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('"업무제목" 업무를 시작했습니다.'), findsOneWidget);
+  });
 }

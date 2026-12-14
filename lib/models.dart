@@ -5,8 +5,8 @@ class WorkTemplate {
   WorkTemplate({
     required this.id,
     required this.title,
-    required this.steps,
-  });
+    required List<String> steps,
+  }) : steps = List<String>.unmodifiable(steps);
 
   final String id;
   final String title;
@@ -152,13 +152,14 @@ class WorkRun {
     required this.id,
     required this.title,
     required this.templateTitle,
-    required this.steps,
+    required List<String> steps,
     required List<bool> checked,
     required this.startedAt,
     List<WorkAttachment> attachments = const [],
     this.note = '',
     this.endedAt,
-  })  : checked = _fitChecked(checked, steps.length),
+  })  : steps = List<String>.unmodifiable(steps),
+        checked = List<bool>.unmodifiable(_fitChecked(checked, steps.length)),
         attachments = List<WorkAttachment>.unmodifiable(attachments);
 
   final String id;
@@ -245,6 +246,19 @@ class WorkRun {
     final rawChecked = _readBoolList(json['checked']);
     final templateTitle = _readString(json['templateTitle']);
     final title = _readString(json['title']);
+    final checked = List<bool>.generate(
+      steps.length,
+      (index) => index < rawChecked.length ? rawChecked[index] : false,
+    );
+    final startedAt =
+        DateTime.tryParse(_readString(json['startedAt'])) ?? DateTime.now();
+    var endedAt = DateTime.tryParse(_readString(json['endedAt']));
+    final isDone = steps.isNotEmpty && checked.every((item) => item);
+    if (!isDone) {
+      endedAt = null;
+    } else if (endedAt != null && endedAt.isBefore(startedAt)) {
+      endedAt = startedAt;
+    }
 
     return WorkRun(
       id: _readString(json['id']),
@@ -252,14 +266,10 @@ class WorkRun {
       templateTitle: templateTitle,
       note: _readString(json['note']),
       steps: steps,
-      checked: List<bool>.generate(
-        steps.length,
-        (index) => index < rawChecked.length ? rawChecked[index] : false,
-      ),
+      checked: checked,
       attachments: _readAttachmentList(json['attachments']),
-      startedAt:
-          DateTime.tryParse(_readString(json['startedAt'])) ?? DateTime.now(),
-      endedAt: DateTime.tryParse(_readString(json['endedAt'])),
+      startedAt: startedAt,
+      endedAt: endedAt,
     );
   }
 }
@@ -318,7 +328,7 @@ List<WorkAttachment> _readAttachmentList(Object? value) {
     final attachment = WorkAttachment.fromJson(mapped);
     if (attachment.id.isEmpty ||
         attachment.name.isEmpty ||
-        attachment.dataBase64.isEmpty ||
+        WorkAttachment.validatedDecodedLength(attachment.dataBase64) == null ||
         !seenIds.add(attachment.id)) {
       continue;
     }

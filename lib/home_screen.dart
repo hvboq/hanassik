@@ -1151,10 +1151,11 @@ class StartRunSheet extends StatelessWidget {
       savingLabel: '시작 중...',
       actionIcon: Icons.play_arrow,
       errorMessage: '진행 업무를 시작하지 못했습니다.',
-      onSave: (title, note) async {
-        await store.startRun(template, title: title, note: note);
-        return true;
-      },
+      onSave: (title, note) => store.startRun(
+        template,
+        title: title,
+        note: note,
+      ),
     );
   }
 }
@@ -1260,7 +1261,10 @@ class _RunDetailsSheetState extends State<RunDetailsSheet> {
                 maxLength: HanassikStore.maxTitleLength,
                 textInputAction: TextInputAction.next,
                 validator: (value) {
-                  final text = value?.trim() ?? '';
+                  final text = HanassikStore.sanitizeSingleLineText(
+                    value ?? '',
+                    maxLength: HanassikStore.maxTitleLength + 1,
+                  );
                   if (text.isEmpty) {
                     return '업무 제목을 입력하세요.';
                   }
@@ -1313,7 +1317,10 @@ class _RunDetailsSheetState extends State<RunDetailsSheet> {
       _isSaving = true;
     });
 
-    final title = _titleController.text.trim();
+    final title = HanassikStore.sanitizeSingleLineText(
+      _titleController.text,
+      maxLength: HanassikStore.maxTitleLength,
+    );
     final note = _noteController.text.trim();
     try {
       final saved = await widget.onSave(title, note);
@@ -1431,7 +1438,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                   maxLength: HanassikStore.maxTitleLength,
                   textInputAction: TextInputAction.next,
                   validator: (value) {
-                    final text = value?.trim() ?? '';
+                    final text = HanassikStore.sanitizeSingleLineText(
+                      value ?? '',
+                      maxLength: HanassikStore.maxTitleLength + 1,
+                    );
                     if (text.isEmpty) {
                       return '템플릿 이름을 입력하세요.';
                     }
@@ -1503,7 +1513,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                               ? TextInputAction.done
                               : TextInputAction.next,
                           validator: (value) {
-                            final text = value?.trim() ?? '';
+                            final text = HanassikStore.sanitizeSingleLineText(
+                              value ?? '',
+                              maxLength: HanassikStore.maxStepLength + 1,
+                            );
                             if (text.length > HanassikStore.maxStepLength) {
                               return '체크 항목은 ${HanassikStore.maxStepLength}자까지 입력할 수 있습니다.';
                             }
@@ -1535,8 +1548,17 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
       return;
     }
 
+    final title = HanassikStore.sanitizeSingleLineText(
+      _titleController.text,
+      maxLength: HanassikStore.maxTitleLength,
+    );
     final steps = _stepControllers
-        .map((controller) => controller.text.trim())
+        .map(
+          (controller) => HanassikStore.sanitizeSingleLineText(
+            controller.text,
+            maxLength: HanassikStore.maxStepLength,
+          ),
+        )
         .where((text) => text.isNotEmpty)
         .toList();
     if (steps.isEmpty) {
@@ -1555,14 +1577,17 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
       if (_isEditing) {
         final saved = await widget.store.updateTemplate(
           widget.template!.id,
-          _titleController.text.trim(),
+          title,
           steps,
         );
         if (!saved) {
           throw StateError('템플릿 수정에 실패했습니다.');
         }
       } else {
-        await widget.store.addTemplate(_titleController.text.trim(), steps);
+        final saved = await widget.store.addTemplate(title, steps);
+        if (!saved) {
+          throw StateError('템플릿 저장에 실패했습니다.');
+        }
       }
 
       if (mounted) {
@@ -1620,7 +1645,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
     }
 
     final hasStep = _stepControllers.any(
-      (controller) => controller.text.trim().isNotEmpty,
+      (controller) => HanassikStore.sanitizeSingleLineText(
+        controller.text,
+        maxLength: HanassikStore.maxStepLength,
+      ).isNotEmpty,
     );
     if (!hasStep) {
       return;

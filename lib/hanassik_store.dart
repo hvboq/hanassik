@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -63,7 +64,9 @@ class HanassikStore extends ChangeNotifier {
   static const maxStepLength = 160;
   static const maxRunNoteLength = 1000;
   static const maxAttachmentNameLength = 120;
+  static const maxMimeTypeLength = 128;
   static const maxIdLength = 128;
+  static const maxRawTextScanLength = 4096;
   static const maxStepsPerTemplate = 20;
   static const maxAttachmentsPerRun = 5;
   static const maxAttachmentBytes = 2 * 1024 * 1024;
@@ -83,6 +86,10 @@ class HanassikStore extends ChangeNotifier {
   static const maxStorageJsonDepth = 16;
   static const maxTemplatesStorageLength = 4 * 1024 * 1024;
   static const maxRunsStorageLength = 48 * 1024 * 1024;
+  static const maxTemplatesWriteBytes = 2 * 1024 * 1024;
+  static const maxRunsWriteBytes = 32 * 1024 * 1024;
+  static const maxWebTotalStorageBytes = 4 * 1024 * 1024;
+  static const maxNativeTotalStorageBytes = 34 * 1024 * 1024;
   static const maxJsonObjectFields = 32;
   static const maxDecodedListItems = 500;
   static const maxRawStepsPerEntry = 100;
@@ -93,347 +100,401 @@ class HanassikStore extends ChangeNotifier {
     'text/csv',
   };
 
-  static final RegExp _unsafeSingleLineChars = RegExp(
-    r'[\x00-\x1F\x7F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
-  );
-  static final RegExp _unsafeMultilineChars = RegExp(
-    r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]',
-  );
   static final RegExp _dotOnlyName = RegExp(r'^\.+$');
 
-  HanassikStore(this._preferences);
+  HanassikStore(
+    this._preferences, {
+    int? maxTotalStorageBytes,
+  }) : maxTotalStorageBytes =
+            _resolveMaxTotalStorageBytes(maxTotalStorageBytes);
 
   final SharedPreferences _preferences;
+  final int maxTotalStorageBytes;
   final List<WorkTemplate> templates = [];
   final List<WorkRun> runs = [];
   bool recoveredFromStorage = false;
+  Future<void> _writeChain = Future<void>.value();
 
-  static Future<HanassikStore> load() async {
+  static int _resolveMaxTotalStorageBytes(int? override) {
+    const platformDefault =
+        kIsWeb ? maxWebTotalStorageBytes : maxNativeTotalStorageBytes;
+    if (override == null || override <= 0) {
+      return platformDefault;
+    }
+    return override < platformDefault ? override : platformDefault;
+  }
+
+  static Future<HanassikStore> load({int? maxTotalStorageBytes}) async {
     final preferences = await SharedPreferences.getInstance();
-    final store = HanassikStore(preferences);
+    final store = HanassikStore(
+      preferences,
+      maxTotalStorageBytes: maxTotalStorageBytes,
+    );
     final hasSeededDefaults =
         preferences.getBool(_hasSeededDefaultsKey) ?? false;
     final hasStoredTemplates = preferences.containsKey(_templatesKey);
     final recoveredTemplates = store._loadTemplates();
-    final recoveredRuns = store._loadRuns();
+    final templatesBytes = utf8ByteLength(_encodeTemplates(store.templates));
+    final recoveredRuns = store._loadRuns(reservedBytes: templatesBytes);
     store.recoveredFromStorage = recoveredTemplates || recoveredRuns;
 
     if (!hasSeededDefaults && !hasStoredTemplates) {
-      store.templates.add(
-        WorkTemplate(
-          id: _newId(),
-          title: '신규 고객 온보딩',
-          steps: [
-            '고객 요청 내용 확인',
-            '필요 자료 체크',
-            '담당자 배정',
-            '진행 상태 공유',
-            '완료 후 결과 기록',
-          ],
-        ),
+      final defaultTemplate = WorkTemplate(
+        id: _newId(),
+        title: '신규 고객 온보딩',
+        steps: [
+          '고객 요청 내용 확인',
+          '필요 자료 체크',
+          '담당자 배정',
+          '진행 상태 공유',
+          '완료 후 결과 기록',
+        ],
       );
-      await store._saveTemplates();
+      await store._saveTemplates([defaultTemplate]);
+      store.templates.add(defaultTemplate);
     }
-    if (!hasSeededDefaults) {
+    if (!hasSeededDefaults &&
+        preferences.getBool(_hasSeededDefaultsKey) != true) {
       await preferences.setBool(_hasSeededDefaultsKey, true);
     }
 
     if (recoveredTemplates) {
-      await store._saveTemplates();
+      await store._saveTemplates(store.templates, allowShrinkOverBudget: true);
     }
     if (recoveredRuns) {
-      await store._saveRuns();
+      await store._saveRuns(store.runs, allowShrinkOverBudget: true);
     }
 
     return store;
   }
 
-  Future<void> addTemplate(String title, List<String> steps) async {
-    final existingIds = {for (final item in templates) item.id};
-    final template = _buildTemplate(
-      title: title,
-      steps: steps,
-      id: _uniqueNewId(existingIds),
-    );
-    if (template == null) {
-      return;
-    }
+  Future<bool> addTemplate(String title, List<String> steps) {
+    return _serialized(() async {
+      final existingIds = {for (final item in templates) item.id};
+      final template = _buildTemplate(
+        title: title,
+        steps: steps,
+        id: _uniqueNewId(existingIds),
+      );
+      if (template == null) {
+        return false;
+      }
 
-    final nextTemplates = [
-      template,
-      ...templates,
-    ].take(maxSavedTemplates).toList();
+      final nextTemplates = [
+        template,
+        ...templates,
+      ].take(maxSavedTemplates).toList();
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
+      await _saveTemplates(nextTemplates);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> deleteTemplate(String id) async {
-    final nextTemplates =
-        templates.where((template) => template.id != id).toList();
-    if (nextTemplates.length == templates.length) {
-      return;
-    }
+  Future<void> deleteTemplate(String id) {
+    return _serialized(() async {
+      final nextTemplates =
+          templates.where((template) => template.id != id).toList();
+      if (nextTemplates.length == templates.length) {
+        return;
+      }
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
+      await _saveTemplates(nextTemplates, allowShrinkOverBudget: true);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+    });
   }
 
   Future<bool> updateTemplate(
     String id,
     String title,
     List<String> steps,
-  ) async {
-    final templateIndex = templates.indexWhere((template) => template.id == id);
-    if (templateIndex == -1) {
-      return false;
-    }
+  ) {
+    return _serialized(() async {
+      final templateIndex =
+          templates.indexWhere((template) => template.id == id);
+      if (templateIndex == -1) {
+        return false;
+      }
 
-    final template = _buildTemplate(title: title, steps: steps, id: id);
-    if (template == null) {
-      return false;
-    }
+      final template = _buildTemplate(title: title, steps: steps, id: id);
+      if (template == null) {
+        return false;
+      }
 
-    final nextTemplates = List<WorkTemplate>.from(templates);
-    nextTemplates[templateIndex] = template;
+      final nextTemplates = List<WorkTemplate>.from(templates);
+      nextTemplates[templateIndex] = template;
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
-    return true;
+      await _saveTemplates(nextTemplates);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> startRun(
+  Future<bool> startRun(
     WorkTemplate template, {
     String? title,
     String note = '',
-  }) async {
-    final normalizedTemplate = _buildTemplate(
-      title: template.title,
-      steps: template.steps,
-      id: template.id,
-    );
-    if (normalizedTemplate == null) {
-      return;
-    }
+  }) {
+    return _serialized(() async {
+      final normalizedTemplate = _buildTemplate(
+        title: template.title,
+        steps: template.steps,
+        id: template.id,
+      );
+      if (normalizedTemplate == null) {
+        return false;
+      }
 
-    final normalizedTitle = _normalizeOptionalText(title, maxTitleLength) ??
-        normalizedTemplate.title;
-    final normalizedNote =
-        _normalizeOptionalText(note, maxRunNoteLength, allowNewlines: true) ??
-            '';
+      final normalizedTitle = _normalizeOptionalText(title, maxTitleLength) ??
+          normalizedTemplate.title;
+      final normalizedNote =
+          _normalizeOptionalText(note, maxRunNoteLength, allowNewlines: true) ??
+              '';
 
-    final existingRunIds = {for (final item in runs) item.id};
-    final nextRuns = [
-      WorkRun(
-        id: _uniqueNewId(existingRunIds),
-        title: normalizedTitle,
-        templateTitle: normalizedTemplate.title,
-        note: normalizedNote,
-        steps: List<String>.from(normalizedTemplate.steps),
-        checked: List<bool>.filled(normalizedTemplate.steps.length, false),
-        startedAt: DateTime.now(),
-      ),
-      ...runs,
-    ].take(maxSavedRuns).toList();
+      final existingRunIds = {for (final item in runs) item.id};
+      final nextRuns = [
+        WorkRun(
+          id: _uniqueNewId(existingRunIds),
+          title: normalizedTitle,
+          templateTitle: normalizedTemplate.title,
+          note: normalizedNote,
+          steps: List<String>.from(normalizedTemplate.steps),
+          checked: List<bool>.filled(normalizedTemplate.steps.length, false),
+          startedAt: DateTime.now(),
+        ),
+        ...runs,
+      ].take(maxSavedRuns).toList();
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
   Future<bool> updateRunDetails(
     String runId, {
     required String title,
     required String note,
-  }) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || runs[runIndex].isDone) {
-      return false;
-    }
+  }) {
+    return _serialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 || runs[runIndex].isDone) {
+        return false;
+      }
 
-    final normalizedTitle = _normalizeRequiredText(title, maxTitleLength);
-    if (normalizedTitle == null) {
-      return false;
-    }
-    final normalizedNote =
-        _normalizeOptionalText(note, maxRunNoteLength, allowNewlines: true) ??
-            '';
+      final normalizedTitle = _normalizeRequiredText(title, maxTitleLength);
+      if (normalizedTitle == null) {
+        return false;
+      }
+      final normalizedNote =
+          _normalizeOptionalText(note, maxRunNoteLength, allowNewlines: true) ??
+              '';
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = runs[runIndex].copyWith(
-      title: normalizedTitle.value,
-      note: normalizedNote,
-    );
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = runs[runIndex].copyWith(
+        title: normalizedTitle.value,
+        note: normalizedNote,
+      );
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> toggleStep(String runId, int index, bool value) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || index < 0 || index >= runs[runIndex].checked.length) {
-      return;
-    }
+  Future<void> toggleStep(String runId, int index, bool value) {
+    return _serialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 ||
+          index < 0 ||
+          index >= runs[runIndex].checked.length) {
+        return;
+      }
 
-    final checked = List<bool>.from(runs[runIndex].checked);
-    checked[index] = value;
+      final checked = List<bool>.from(runs[runIndex].checked);
+      checked[index] = value;
 
-    final wasDone = runs[runIndex].isDone;
-    final updatedRun = runs[runIndex].copyWith(checked: checked);
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = updatedRun.isDone
-        ? updatedRun.copyWith(
-            endedAt: wasDone ? runs[runIndex].endedAt : DateTime.now(),
-          )
-        : updatedRun.copyWith(clearEndedAt: true);
+      final wasDone = runs[runIndex].isDone;
+      final updatedRun = runs[runIndex].copyWith(checked: checked);
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = updatedRun.isDone
+          ? updatedRun.copyWith(
+              endedAt: wasDone ? runs[runIndex].endedAt : DateTime.now(),
+            )
+          : updatedRun.copyWith(clearEndedAt: true);
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+    });
   }
 
   Future<bool> addAttachments(
     String runId,
     List<WorkAttachment> attachments,
-  ) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || attachments.isEmpty) {
-      return false;
-    }
-
-    final run = runs[runIndex];
-    final remainingSlots = maxAttachmentsPerRun - run.attachments.length;
-    if (remainingSlots <= 0) {
-      return false;
-    }
-
-    final normalizedAttachments = <WorkAttachment>[];
-    final seenIds = {
-      for (final attachment in run.attachments) attachment.id,
-    };
-    var totalImagePixels = runImagePixelCount(run.attachments);
-    for (final attachment in attachments) {
-      if (normalizedAttachments.length == remainingSlots) {
-        break;
+  ) {
+    return _serialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 || attachments.isEmpty) {
+        return false;
       }
 
-      final normalized = _normalizeAttachment(
-        attachment,
-        seenIds,
-        remainingImagePixels: maxImagePixelsPerRun - totalImagePixels,
+      final run = runs[runIndex];
+      final remainingSlots = maxAttachmentsPerRun - run.attachments.length;
+      if (remainingSlots <= 0) {
+        return false;
+      }
+
+      final normalizedAttachments = <WorkAttachment>[];
+      final seenIds = {
+        for (final attachment in run.attachments) attachment.id,
+      };
+      var totalImagePixels = runImagePixelCount(run.attachments);
+      for (final attachment in attachments) {
+        if (normalizedAttachments.length == remainingSlots) {
+          break;
+        }
+
+        final normalized = _normalizeAttachment(
+          attachment,
+          seenIds,
+          remainingImagePixels: maxImagePixelsPerRun - totalImagePixels,
+        );
+        if (normalized == null) {
+          continue;
+        }
+        totalImagePixels += normalized.imagePixels;
+        normalizedAttachments.add(normalized.value);
+      }
+
+      if (normalizedAttachments.isEmpty) {
+        return false;
+      }
+
+      final existingBytes = runs.fold<int>(
+        0,
+        (total, run) =>
+            total +
+            run.attachments.fold<int>(
+              0,
+              (sum, attachment) => sum + attachment.dataBase64.length,
+            ),
       );
-      if (normalized == null) {
-        continue;
+      final newBytes = normalizedAttachments.fold<int>(
+        0,
+        (total, attachment) => total + attachment.dataBase64.length,
+      );
+      if (existingBytes + newBytes > maxTotalAttachmentEncodedBytes) {
+        return false;
       }
-      totalImagePixels += normalized.imagePixels;
-      normalizedAttachments.add(normalized.value);
-    }
 
-    if (normalizedAttachments.isEmpty) {
-      return false;
-    }
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = run.copyWith(
+        attachments: [
+          ...run.attachments,
+          ...normalizedAttachments,
+        ],
+      );
 
-    final existingBytes = runs.fold<int>(
-      0,
-      (total, run) =>
-          total +
-          run.attachments.fold<int>(
-            0,
-            (sum, attachment) => sum + attachment.dataBase64.length,
-          ),
-    );
-    final newBytes = normalizedAttachments.fold<int>(
-      0,
-      (total, attachment) => total + attachment.dataBase64.length,
-    );
-    if (existingBytes + newBytes > maxTotalAttachmentEncodedBytes) {
-      return false;
-    }
+      final encoded = _encodeRuns(nextRuns);
+      if (!_fitsSerializedPayloadBudget(key: _runsKey, encoded: encoded)) {
+        return false;
+      }
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = run.copyWith(
-      attachments: [
-        ...run.attachments,
-        ...normalizedAttachments,
-      ],
-    );
-
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      await _saveEncodedRuns(encoded);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<bool> removeAttachment(String runId, String attachmentId) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1) {
-      return false;
-    }
+  Future<bool> removeAttachment(String runId, String attachmentId) {
+    return _serialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1) {
+        return false;
+      }
 
-    final run = runs[runIndex];
-    final nextAttachments = run.attachments
-        .where((attachment) => attachment.id != attachmentId)
-        .toList();
-    if (nextAttachments.length == run.attachments.length) {
-      return false;
-    }
+      final run = runs[runIndex];
+      final nextAttachments = run.attachments
+          .where((attachment) => attachment.id != attachmentId)
+          .toList();
+      if (nextAttachments.length == run.attachments.length) {
+        return false;
+      }
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = run.copyWith(attachments: nextAttachments);
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = run.copyWith(attachments: nextAttachments);
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      await _saveRuns(nextRuns, allowShrinkOverBudget: true);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> deleteRun(String id) async {
-    final nextRuns = runs.where((run) => run.id != id).toList();
-    if (nextRuns.length == runs.length) {
-      return;
-    }
+  Future<void> deleteRun(String id) {
+    return _serialized(() async {
+      final nextRuns = runs.where((run) => run.id != id).toList();
+      if (nextRuns.length == runs.length) {
+        return;
+      }
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns, allowShrinkOverBudget: true);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+    });
   }
 
-  Future<int> deleteCompletedRuns() async {
-    final nextRuns = runs.where((run) => !run.isDone).toList();
-    final deletedCount = runs.length - nextRuns.length;
-    if (deletedCount == 0) {
-      return 0;
-    }
+  Future<int> deleteCompletedRuns() {
+    return _serialized(() async {
+      final nextRuns = runs.where((run) => !run.isDone).toList();
+      final deletedCount = runs.length - nextRuns.length;
+      if (deletedCount == 0) {
+        return 0;
+      }
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return deletedCount;
+      await _saveRuns(nextRuns, allowShrinkOverBudget: true);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return deletedCount;
+    });
+  }
+
+  Future<T> _serialized<T>(Future<T> Function() action) {
+    final previous = _writeChain;
+    final completer = Completer<void>();
+    _writeChain = completer.future;
+    return previous.then((_) => action()).whenComplete(() {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    });
   }
 
   void dismissRecoveryNotice() {
@@ -480,13 +541,27 @@ class HanassikStore extends ChangeNotifier {
       loadedTemplates.add(template.value);
     }
 
+    var encoded = _encodeTemplates(loadedTemplates);
+    final maxAllowedTemplatesBytes =
+        min(maxTemplatesWriteBytes, maxTotalStorageBytes);
+    while (loadedTemplates.isNotEmpty &&
+        !_fitsSingleKeyWriteLimit(
+          encoded,
+          maxChars: maxTemplatesStorageLength,
+          maxBytes: maxAllowedTemplatesBytes,
+        )) {
+      loadedTemplates.removeLast();
+      recovered = true;
+      encoded = _encodeTemplates(loadedTemplates);
+    }
+
     templates
       ..clear()
       ..addAll(loadedTemplates);
     return recovered;
   }
 
-  bool _loadRuns() {
+  bool _loadRuns({int reservedBytes = 0}) {
     final raw = _preferences.getString(_runsKey);
     if (raw == null) {
       return false;
@@ -539,33 +614,184 @@ class HanassikStore extends ChangeNotifier {
       loadedRuns.add(runValue);
     }
 
+    final remainingTotalBytes = max(0, maxTotalStorageBytes - reservedBytes);
+    final maxAllowedRunsBytes = min(maxRunsWriteBytes, remainingTotalBytes);
+    var encoded = _encodeRuns(loadedRuns);
+    if (!_fitsSingleKeyWriteLimit(
+      encoded,
+      maxChars: maxRunsStorageLength,
+      maxBytes: maxAllowedRunsBytes,
+    )) {
+      recovered = true;
+      for (var i = loadedRuns.length - 1; i >= 0; i--) {
+        if (_fitsSingleKeyWriteLimit(
+          encoded,
+          maxChars: maxRunsStorageLength,
+          maxBytes: maxAllowedRunsBytes,
+        )) {
+          break;
+        }
+        final current = loadedRuns[i];
+        if (current.attachments.isEmpty) {
+          continue;
+        }
+        final remainingAttachments = List<WorkAttachment>.from(
+          current.attachments,
+        );
+        while (remainingAttachments.isNotEmpty) {
+          remainingAttachments.removeLast();
+          loadedRuns[i] = current.copyWith(attachments: remainingAttachments);
+          encoded = _encodeRuns(loadedRuns);
+          if (_fitsSingleKeyWriteLimit(
+            encoded,
+            maxChars: maxRunsStorageLength,
+            maxBytes: maxAllowedRunsBytes,
+          )) {
+            break;
+          }
+        }
+      }
+      while (loadedRuns.isNotEmpty &&
+          !_fitsSingleKeyWriteLimit(
+            encoded,
+            maxChars: maxRunsStorageLength,
+            maxBytes: maxAllowedRunsBytes,
+          )) {
+        loadedRuns.removeLast();
+        encoded = _encodeRuns(loadedRuns);
+      }
+    }
+
     runs
       ..clear()
       ..addAll(loadedRuns);
     return recovered;
   }
 
-  Future<void> _saveTemplates([List<WorkTemplate>? value]) async {
-    final saved = await _preferences.setString(
-      _templatesKey,
-      jsonEncode(
-        (value ?? templates).map((template) => template.toJson()).toList(),
-      ),
-    );
+  static String _encodeTemplates(List<WorkTemplate> value) {
+    return jsonEncode(value.map((template) => template.toJson()).toList());
+  }
+
+  static String _encodeRuns(List<WorkRun> value) {
+    return jsonEncode(value.map((run) => run.toJson()).toList());
+  }
+
+  static bool _fitsSingleKeyWriteLimit(
+    String encoded, {
+    required int maxChars,
+    required int maxBytes,
+  }) {
+    return encoded.length <= maxChars && utf8ByteLength(encoded) <= maxBytes;
+  }
+
+  bool _fitsSerializedPayloadBudget({
+    required String key,
+    required String encoded,
+    bool allowShrinkOverBudget = false,
+  }) {
+    final isTemplates = key == _templatesKey;
+    final maxChars =
+        isTemplates ? maxTemplatesStorageLength : maxRunsStorageLength;
+    final maxKeyBytes =
+        isTemplates ? maxTemplatesWriteBytes : maxRunsWriteBytes;
+    if (encoded.length > maxChars) {
+      return false;
+    }
+    final encodedBytes = utf8ByteLength(encoded);
+    if (encodedBytes > maxKeyBytes) {
+      return false;
+    }
+    final otherKey = isTemplates ? _runsKey : _templatesKey;
+    final otherRaw = _preferences.getString(otherKey);
+    final otherBytes = otherRaw == null ? 0 : utf8ByteLength(otherRaw);
+    if (encodedBytes + otherBytes <= maxTotalStorageBytes) {
+      return true;
+    }
+    if (allowShrinkOverBudget) {
+      final currentRaw = _preferences.getString(key);
+      if (currentRaw != null && encodedBytes < utf8ByteLength(currentRaw)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _saveTemplates(
+    List<WorkTemplate> value, {
+    bool allowShrinkOverBudget = false,
+  }) async {
+    final encoded = _encodeTemplates(value);
+    if (!_fitsSerializedPayloadBudget(
+      key: _templatesKey,
+      encoded: encoded,
+      allowShrinkOverBudget: allowShrinkOverBudget,
+    )) {
+      throw StateError('템플릿 저장 용량 한도를 초과했습니다.');
+    }
+    final saved = await _preferences.setString(_templatesKey, encoded);
     if (!saved) {
       throw StateError('템플릿 저장에 실패했습니다.');
     }
-    await _preferences.setBool(_hasSeededDefaultsKey, true);
+    if (_preferences.getBool(_hasSeededDefaultsKey) != true) {
+      try {
+        await _preferences.setBool(_hasSeededDefaultsKey, true);
+      } on Object {
+        // Templates are already persisted; keep memory consistent with storage.
+      }
+    }
   }
 
-  Future<void> _saveRuns([List<WorkRun>? value]) async {
-    final saved = await _preferences.setString(
-      _runsKey,
-      jsonEncode((value ?? runs).map((run) => run.toJson()).toList()),
+  Future<void> _saveRuns(
+    List<WorkRun> value, {
+    bool allowShrinkOverBudget = false,
+  }) async {
+    final encoded = _encodeRuns(value);
+    await _saveEncodedRuns(
+      encoded,
+      allowShrinkOverBudget: allowShrinkOverBudget,
     );
+  }
+
+  Future<void> _saveEncodedRuns(
+    String encoded, {
+    bool allowShrinkOverBudget = false,
+  }) async {
+    if (!_fitsSerializedPayloadBudget(
+      key: _runsKey,
+      encoded: encoded,
+      allowShrinkOverBudget: allowShrinkOverBudget,
+    )) {
+      throw StateError('진행 업무 저장 용량 한도를 초과했습니다.');
+    }
+    final saved = await _preferences.setString(_runsKey, encoded);
     if (!saved) {
       throw StateError('진행 업무 저장에 실패했습니다.');
     }
+  }
+
+  static int utf8ByteLength(String value) {
+    var bytes = 0;
+    for (var i = 0; i < value.length; i++) {
+      final unit = value.codeUnitAt(i);
+      if (unit <= 0x7F) {
+        bytes += 1;
+      } else if (unit <= 0x7FF) {
+        bytes += 2;
+      } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+        if (i + 1 < value.length) {
+          final next = value.codeUnitAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            bytes += 4;
+            i++;
+            continue;
+          }
+        }
+        bytes += 3;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
   }
 
   static List<dynamic>? _decodeList(String raw, {required int maxLength}) {
@@ -1562,17 +1788,26 @@ class HanassikStore extends ChangeNotifier {
   }
 
   static String? sanitizeAttachmentName(String raw) {
-    final cleaned = raw.replaceAll(_unsafeSingleLineChars, '');
-    final segments = cleaned.split(RegExp(r'[/\\]'));
-    final basename = segments.isEmpty ? '' : segments.last.trim();
-    if (basename.isEmpty || _dotOnlyName.hasMatch(basename)) {
+    final slashIndex = raw.lastIndexOf('/');
+    final backslashIndex = raw.lastIndexOf('\\');
+    final sepIndex = slashIndex > backslashIndex ? slashIndex : backslashIndex;
+    final tail = sepIndex >= 0 ? raw.substring(sepIndex + 1) : raw;
+    if (tail.isEmpty) {
       return null;
     }
-    final limited = _truncateSafe(basename, maxAttachmentNameLength).trim();
+    final limited = _sanitizeBoundedText(
+      tail,
+      maxAttachmentNameLength,
+      allowNewlines: false,
+    );
     if (limited.isEmpty || _dotOnlyName.hasMatch(limited)) {
       return null;
     }
     return limited;
+  }
+
+  static String sanitizeSingleLineText(String raw, {required int maxLength}) {
+    return _sanitizeBoundedText(raw, maxLength, allowNewlines: false);
   }
 
   static String? detectNonImageMimeType(String fileName, Uint8List bytes) {
@@ -1637,6 +1872,9 @@ class HanassikStore extends ChangeNotifier {
     }
     recovered = recovered || sanitizedName != rawName;
 
+    if (rawDataBase64.length > maxAttachmentEncodedLength + 1024) {
+      return null;
+    }
     final dataBase64 = rawDataBase64.trim();
     if (dataBase64.isEmpty || dataBase64.length > maxAttachmentEncodedLength) {
       return null;
@@ -1650,7 +1888,7 @@ class HanassikStore extends ChangeNotifier {
 
     String? mimeType;
     if (rawMimeType != null) {
-      if (rawMimeType is! String) {
+      if (rawMimeType is! String || rawMimeType.length > maxMimeTypeLength) {
         recovered = true;
       } else {
         final normalizedMime = rawMimeType.trim().toLowerCase();
@@ -1707,7 +1945,11 @@ class HanassikStore extends ChangeNotifier {
 
     if (raw is String) {
       if (raw.length <= maxIdLength * 2) {
-        final sanitized = raw.replaceAll(_unsafeSingleLineChars, '').trim();
+        final sanitized = _sanitizeBoundedText(
+          raw,
+          maxIdLength + 1,
+          allowNewlines: false,
+        );
         if (sanitized.length <= maxIdLength) {
           id = sanitized;
         }
@@ -1734,12 +1976,11 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final sanitized = _sanitizeText(raw, allowNewlines: false);
-    if (sanitized.isEmpty) {
-      return null;
-    }
-
-    final limited = _truncateSafe(sanitized, maxLength).trim();
+    final limited = _sanitizeBoundedText(
+      raw,
+      maxLength,
+      allowNewlines: false,
+    );
     if (limited.isEmpty) {
       return null;
     }
@@ -1755,38 +1996,109 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final sanitized = _sanitizeText(raw, allowNewlines: allowNewlines);
-    if (sanitized.isEmpty) {
-      return null;
-    }
-
-    final limited = _truncateSafe(sanitized, maxLength).trim();
+    final limited = _sanitizeBoundedText(
+      raw,
+      maxLength,
+      allowNewlines: allowNewlines,
+    );
     return limited.isEmpty ? null : limited;
   }
 
-  static String _sanitizeText(String raw, {required bool allowNewlines}) {
-    if (allowNewlines) {
-      return raw
-          .replaceAll('\r\n', '\n')
-          .replaceAll('\r', '\n')
-          .replaceAll(_unsafeMultilineChars, '')
-          .trim();
+  static String _sanitizeBoundedText(
+    String raw,
+    int maxLength, {
+    required bool allowNewlines,
+  }) {
+    if (raw.isEmpty || maxLength <= 0) {
+      return '';
     }
-    return raw.replaceAll(_unsafeSingleLineChars, '').trim();
+    final scanCap = max(maxRawTextScanLength, maxLength * 8);
+    final scanLimit = raw.length < scanCap ? raw.length : scanCap;
+    final buffer = StringBuffer();
+    var written = 0;
+    var started = false;
+    for (var i = 0; i < scanLimit && written < maxLength; i++) {
+      var unit = raw.codeUnitAt(i);
+      if (allowNewlines && unit == 0x0D) {
+        if (i + 1 < scanLimit && raw.codeUnitAt(i + 1) == 0x0A) {
+          i++;
+        }
+        unit = 0x0A;
+      } else if (allowNewlines && (unit == 0x2028 || unit == 0x2029)) {
+        unit = 0x0A;
+      }
+      if (_isUnsafeCodeUnit(unit, allowNewlines: allowNewlines)) {
+        continue;
+      }
+      if (!started) {
+        if (_isTrimWhitespace(unit)) {
+          continue;
+        }
+        started = true;
+      }
+      if (unit >= 0xD800 && unit <= 0xDBFF) {
+        if (i + 1 < scanLimit) {
+          final next = raw.codeUnitAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {
+            if (written + 2 > maxLength) {
+              break;
+            }
+            buffer
+              ..writeCharCode(unit)
+              ..writeCharCode(next);
+            written += 2;
+            i++;
+          }
+        }
+        continue;
+      }
+      if (unit >= 0xDC00 && unit <= 0xDFFF) {
+        continue;
+      }
+      buffer.writeCharCode(unit);
+      written++;
+    }
+    return buffer.toString().trim();
   }
 
-  static String _truncateSafe(String value, int maxLength) {
-    if (value.length <= maxLength) {
-      return value;
-    }
-    var end = maxLength;
-    if (end > 0) {
-      final last = value.codeUnitAt(end - 1);
-      if (last >= 0xD800 && last <= 0xDBFF) {
-        end--;
+  static bool _isUnsafeCodeUnit(int unit, {required bool allowNewlines}) {
+    if (unit <= 0x1F) {
+      if (allowNewlines && (unit == 0x09 || unit == 0x0A)) {
+        return false;
       }
+      return true;
     }
-    return value.substring(0, end);
+    if (unit == 0x7F || (unit >= 0x80 && unit <= 0x9F)) {
+      return true;
+    }
+    if (unit == 0x061C ||
+        unit == 0x200E ||
+        unit == 0x200F ||
+        (unit >= 0x2028 && unit <= 0x202E) ||
+        (unit >= 0x2066 && unit <= 0x2069) ||
+        unit == 0xFEFF) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool _isTrimWhitespace(int unit) {
+    return unit == 0x20 ||
+        unit == 0x09 ||
+        unit == 0x0A ||
+        unit == 0x0B ||
+        unit == 0x0C ||
+        unit == 0x0D ||
+        unit == 0x85 ||
+        unit == 0xA0 ||
+        unit == 0x1680 ||
+        (unit >= 0x2000 && unit <= 0x200A) ||
+        unit == 0x2028 ||
+        unit == 0x2029 ||
+        unit == 0x202F ||
+        unit == 0x205F ||
+        unit == 0x3000 ||
+        unit == 0xFEFF;
   }
 
   static _StorageItem<DateTime> _normalizeStartedAt(Object? raw) {

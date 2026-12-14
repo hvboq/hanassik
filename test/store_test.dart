@@ -1192,15 +1192,377 @@ void main() {
       'steps': ['확인'],
       'checked': [false],
       'startedAt': '2026-06-24T10:00:00.000Z',
+      'endedAt': '2026-06-24T11:00:00.000Z',
       'attachments': [
         {1: 'non-string-key'},
+        {'id': 'bad-b64', 'name': 'broken.txt', 'dataBase64': 'AB=='},
         {'id': 'dup', 'name': 'first.txt', 'dataBase64': 'AA=='},
         {'id': 'dup', 'name': 'second.txt', 'dataBase64': 'AA=='},
       ],
     });
+    expect(parsedRun.endedAt, isNull);
     expect(parsedRun.attachments, hasLength(1));
     expect(parsedRun.attachments.single.name, 'first.txt');
+
+    final clampedDoneRun = WorkRun.fromJson({
+      'id': 'clamped',
+      'templateTitle': '종료 보정',
+      'steps': ['확인'],
+      'checked': [true],
+      'startedAt': '2026-06-24T10:00:00.000Z',
+      'endedAt': '2026-06-24T09:00:00.000Z',
+    });
+    expect(clampedDoneRun.endedAt, DateTime.parse('2026-06-24T10:00:00.000Z'));
   });
+
+  test(
+      'enforces serialized payload budget before setString and recovers oversized web storage',
+      () async {
+    expect(HanassikStore.utf8ByteLength('abc'), utf8.encode('abc').length);
+    expect(
+      HanassikStore.utf8ByteLength('하나씩😀'),
+      utf8.encode('하나씩😀').length,
+    );
+
+    final basePrefs = await SharedPreferences.getInstance();
+    final spyPrefs = _SpySharedPreferences(basePrefs);
+    final webStore = HanassikStore(
+      spyPrefs,
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+
+    await webStore.startRun(
+      WorkTemplate(id: 'web-run', title: '웹 저장소 테스트', steps: ['확인']),
+    );
+    final runId = webStore.runs.single.id;
+    final twoMiBBase64 = base64Encode(Uint8List(2 * 1024 * 1024));
+
+    final firstSaved = await webStore.addAttachments(runId, [
+      WorkAttachment(
+        id: 'att-1',
+        name: 'first.bin',
+        dataBase64: twoMiBBase64,
+      ),
+    ]);
+    expect(firstSaved, isTrue);
+
+    final callsBeforeRejected = spyPrefs.setStringCalls;
+    final secondSaved = await webStore.addAttachments(runId, [
+      WorkAttachment(
+        id: 'att-2',
+        name: 'second.bin',
+        dataBase64: twoMiBBase64,
+      ),
+    ]);
+    expect(secondSaved, isFalse);
+    expect(spyPrefs.setStringCalls, callsBeforeRejected);
+    expect(webStore.runs.single.attachments, hasLength(1));
+
+    // Combined templates + runs budget rejects growth before setString,
+    // rolls back memory, and still permits shrinking/deleting items.
+    SharedPreferences.setMockInitialValues({});
+    final tightBasePrefs = await SharedPreferences.getInstance();
+    final tightSpyPrefs = _SpySharedPreferences(tightBasePrefs);
+    final tightStore = HanassikStore(
+      tightSpyPrefs,
+      maxTotalStorageBytes: 512,
+    );
+    await tightStore.addTemplate('짧은 템플릿', ['단계 1']);
+    final persistedBefore = tightBasePrefs.getString(_templatesKey);
+    final writesBefore = tightSpyPrefs.setStringCalls;
+
+    await expectLater(
+      tightStore.addTemplate(
+        _repeat('가', 60),
+        [_repeat('나', 120), _repeat('다', 120)],
+      ),
+      throwsStateError,
+    );
+    expect(tightSpyPrefs.setStringCalls, writesBefore);
+    expect(tightStore.templates, hasLength(1));
+    expect(tightBasePrefs.getString(_templatesKey), persistedBefore);
+
+    // Load under web 4 MiB budget trims excess legacy attachments cleanly.
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        for (var i = 0; i < 3; i++)
+          {
+            'id': 'legacy-$i',
+            'templateTitle': '웹 복구 $i',
+            'steps': ['확인'],
+            'checked': [false],
+            'startedAt': '2026-06-24T00:00:00.000Z',
+            'attachments': [
+              {
+                'id': 'legacy-att-$i',
+                'name': 'blob-$i.bin',
+                'dataBase64': twoMiBBase64,
+              },
+            ],
+          },
+      ]),
+    });
+
+    final recoveredWebStore = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    final reloadedPrefs = await SharedPreferences.getInstance();
+    final savedRunsJson = reloadedPrefs.getString(_runsKey)!;
+
+    expect(recoveredWebStore.recoveredFromStorage, isTrue);
+    expect(recoveredWebStore.runs, hasLength(3));
+    expect(
+      HanassikStore.utf8ByteLength(savedRunsJson),
+      lessThanOrEqualTo(HanassikStore.maxWebTotalStorageBytes),
+    );
+    expect(recoveredWebStore.runs[0].attachments, hasLength(1));
+    expect(recoveredWebStore.runs[1].attachments, isEmpty);
+    expect(recoveredWebStore.runs[2].attachments, isEmpty);
+
+    // Deleting/shrinking still works even if storage already exceeds budget.
+    final alreadyOverBasePrefs = await SharedPreferences.getInstance();
+    await alreadyOverBasePrefs.setString(
+      _runsKey,
+      jsonEncode([
+        WorkRun(
+          id: 'over-1',
+          title: '초과 1',
+          templateTitle: '초과 1',
+          steps: const ['확인'],
+          checked: const [false],
+          startedAt: DateTime(2026, 6, 24),
+          attachments: [
+            WorkAttachment(
+              id: 'a1',
+              name: 'a1.txt',
+              dataBase64: base64Encode(Uint8List(300)),
+            ),
+            WorkAttachment(
+              id: 'a2',
+              name: 'a2.txt',
+              dataBase64: base64Encode(Uint8List(300)),
+            ),
+          ],
+        ).toJson(),
+      ]),
+    );
+    final shrinkingStore = HanassikStore(
+      alreadyOverBasePrefs,
+      maxTotalStorageBytes: 700,
+    );
+    shrinkingStore.runs.add(
+      WorkRun(
+        id: 'over-1',
+        title: '초과 1',
+        templateTitle: '초과 1',
+        steps: const ['확인'],
+        checked: const [false],
+        startedAt: DateTime(2026, 6, 24),
+        attachments: [
+          WorkAttachment(
+            id: 'a1',
+            name: 'a1.txt',
+            dataBase64: base64Encode(Uint8List(300)),
+          ),
+          WorkAttachment(
+            id: 'a2',
+            name: 'a2.txt',
+            dataBase64: base64Encode(Uint8List(300)),
+          ),
+        ],
+      ),
+    );
+    expect(await shrinkingStore.removeAttachment('over-1', 'a2'), isTrue);
+    expect(shrinkingStore.runs.single.attachments, hasLength(1));
+  });
+
+  test(
+      'preserves atomic rollback on storage failure and serializes concurrent mutations',
+      () async {
+    final basePrefs = await SharedPreferences.getInstance();
+    final spyPrefs = _SpySharedPreferences(basePrefs);
+    final store = HanassikStore(spyPrefs);
+
+    await store.addTemplate('원본 템플릿', ['단계 1', '단계 2', '단계 3']);
+    final template = store.templates.single;
+    await store.startRun(template);
+    final runId = store.runs.single.id;
+
+    // 1. Storage write exception rolls back memory atomically and leaves queue usable.
+    spyPrefs.throwOnSetString = StateError('QuotaExceededError');
+    await expectLater(
+      store.updateRunDetails(runId, title: '실패할 수정', note: '메모'),
+      throwsStateError,
+    );
+    expect(store.runs.single.title, '원본 템플릿');
+    expect(store.runs.single.note, isEmpty);
+
+    // 2. setString returning false also rolls back atomically.
+    spyPrefs
+      ..throwOnSetString = null
+      ..failSetString = true;
+    await expectLater(
+      store.updateTemplate(template.id, '실패할 템플릿', ['단계']),
+      throwsStateError,
+    );
+    expect(store.templates.single.title, '원본 템플릿');
+
+    // 3. setBool failure after setString succeeds does not desync memory from disk.
+    spyPrefs
+      ..failSetString = false
+      ..throwOnSetBool = StateError('flag failed');
+    final updated = await store.updateTemplate(template.id, '성공 템플릿', ['단계 1']);
+    expect(updated, isTrue);
+    expect(store.templates.single.title, '성공 템플릿');
+
+    // 4. Concurrent mutations under delayed persistence preserve all updates.
+    spyPrefs
+      ..throwOnSetBool = null
+      ..setStringDelay = const Duration(milliseconds: 10);
+    await Future.wait([
+      store.toggleStep(runId, 0, true),
+      store.toggleStep(runId, 1, true),
+      store.toggleStep(runId, 2, true),
+    ]);
+    expect(store.runs.single.checked, [true, true, true]);
+    expect(store.runs.single.isDone, isTrue);
+    final persistedRuns = jsonDecode(basePrefs.getString(_runsKey)!) as List;
+    expect(
+      (persistedRuns.single as Map<String, dynamic>)['checked'],
+      [true, true, true],
+    );
+  });
+
+  test(
+      'bounds oversized raw text/filename/MIME sanitization and freezes model lists',
+      () async {
+    final hugeNullPrefix = '${'\x00' * 20000}정상제목';
+    expect(
+      HanassikStore.sanitizeSingleLineText(
+        hugeNullPrefix,
+        maxLength: HanassikStore.maxTitleLength,
+      ),
+      isEmpty,
+    );
+    expect(
+      HanassikStore.sanitizeSingleLineText(
+        '제목\u0085\u2028\u2029\u202E끝',
+        maxLength: HanassikStore.maxTitleLength,
+      ),
+      '제목끝',
+    );
+    // Preserves surrogate pairs without splitting at maxLength boundary
+    final emojiBoundary = '${'a' * 79}😀';
+    expect(
+      HanassikStore.sanitizeSingleLineText(
+        emojiBoundary,
+        maxLength: HanassikStore.maxTitleLength,
+      ),
+      'a' * 79,
+    );
+    expect(
+      HanassikStore.sanitizeAttachmentName('${'/' * 50000}report\u2028.pdf'),
+      'report.pdf',
+    );
+
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    expect(await store.addTemplate('\u202E\x00', ['단계']), isFalse);
+    expect(store.templates, isEmpty);
+
+    // Oversized raw MIME type in storage is stripped cleanly without DoS
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'mime-bound',
+          'templateTitle': '테스트',
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'long-mime',
+              'name': 'note.txt',
+              'dataBase64': 'AA==',
+              'mimeType': 'text/${'x' * 1000}',
+            },
+          ],
+        },
+      ]),
+    });
+    final loaded = await HanassikStore.load();
+    expect(loaded.recoveredFromStorage, isTrue);
+    expect(loaded.runs.single.attachments.single.mimeType, isNull);
+
+    // Model step/checked lists are unmodifiable snapshots
+    final mutableSteps = ['하나'];
+    final mutableChecked = [false];
+    final tpl = WorkTemplate(id: 't1', title: '템플릿', steps: mutableSteps);
+    final run = WorkRun(
+      id: 'r1',
+      title: '실행',
+      templateTitle: '템플릿',
+      steps: mutableSteps,
+      checked: mutableChecked,
+      startedAt: DateTime(2026, 6, 24),
+    );
+    mutableSteps.add('둘');
+    mutableChecked.add(true);
+    expect(tpl.steps, ['하나']);
+    expect(run.steps, ['하나']);
+    expect(run.checked, [false]);
+    expect(() => tpl.steps.add('x'), throwsUnsupportedError);
+    expect(() => run.steps.add('x'), throwsUnsupportedError);
+    expect(() => run.checked.add(true), throwsUnsupportedError);
+  });
+}
+
+class _SpySharedPreferences implements SharedPreferences {
+  _SpySharedPreferences(this._inner);
+
+  final SharedPreferences _inner;
+  int setStringCalls = 0;
+  bool failSetString = false;
+  Object? throwOnSetString;
+  Object? throwOnSetBool;
+  Duration setStringDelay = Duration.zero;
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    setStringCalls++;
+    if (setStringDelay > Duration.zero) {
+      await Future<void>.delayed(setStringDelay);
+    }
+    if (throwOnSetString != null) {
+      throw throwOnSetString!;
+    }
+    if (failSetString) {
+      return false;
+    }
+    return _inner.setString(key, value);
+  }
+
+  @override
+  Future<bool> setBool(String key, bool value) async {
+    if (throwOnSetBool != null) {
+      throw throwOnSetBool!;
+    }
+    return _inner.setBool(key, value);
+  }
+
+  @override
+  String? getString(String key) => _inner.getString(key);
+
+  @override
+  bool? getBool(String key) => _inner.getBool(key);
+
+  @override
+  bool containsKey(String key) => _inner.containsKey(key);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 String _repeat(String value, int count) {
