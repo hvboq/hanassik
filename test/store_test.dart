@@ -856,6 +856,351 @@ void main() {
     final truncatedBmp = _minimalBmp(16, 16).sublist(0, 30);
     expect(HanassikStore.inspectImageBytes(truncatedBmp).isValid, isFalse);
   });
+
+  test(
+      'inspectImageBytes enforces cumulative animation pixel budgets and header bounds',
+      () async {
+    // 1. APNG cumulative pixel flood: 4000x4000 x 2 frames = 32M > 16M
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalPng(4000, 4000, apngFrames: 2),
+      ).isValid,
+      isFalse,
+    );
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalPng(1000, 1000, apngFrames: 17),
+      ).isValid,
+      isFalse,
+    );
+    final validApng = HanassikStore.inspectImageBytes(
+      _minimalPng(1000, 1000, apngFrames: 16),
+    );
+    expect(validApng.isValid, isTrue);
+    expect(validApng.totalPixels, 16000000);
+
+    // 2. GIF cumulative pixel flood & per-run budget accounting
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalGif(4000, 4000, frames: 2),
+      ).isValid,
+      isFalse,
+    );
+    final budgetGifBytes = _minimalGif(1000, 1000, frames: 16);
+    final validBudgetGif = HanassikStore.inspectImageBytes(budgetGifBytes);
+    expect(validBudgetGif.isValid, isTrue);
+    expect(validBudgetGif.totalPixels, 16000000);
+
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 'anim-budget', title: '애니메이션 예산', steps: ['확인']),
+    );
+    final runId = store.runs.single.id;
+    final budgetGifBase64 = base64Encode(budgetGifBytes);
+    final saved = await store.addAttachments(runId, [
+      WorkAttachment(
+        id: 'gif-1',
+        name: 'a.gif',
+        dataBase64: budgetGifBase64,
+        mimeType: 'image/gif',
+      ),
+      WorkAttachment(
+        id: 'gif-2',
+        name: 'b.gif',
+        dataBase64: budgetGifBase64,
+        mimeType: 'image/gif',
+      ),
+      WorkAttachment(
+        id: 'gif-3-over-budget',
+        name: 'c.gif',
+        dataBase64: _oneByOnePngBase64,
+        mimeType: 'image/png',
+      ),
+    ]);
+    expect(saved, isTrue);
+    expect(store.runs.single.attachments.map((a) => a.id), ['gif-1', 'gif-2']);
+
+    // 3. WebP animated cumulative pixel flood, out-of-canvas ANMF, and inner VP8L smuggling
+    expect(
+      HanassikStore.inspectImageBytes(
+        _minimalAnimatedWebp(4000, 4000, frames: 2),
+      ).isValid,
+      isFalse,
+    );
+    final offsetOverflowWebp = _minimalAnimatedWebp(10, 10, frames: 1);
+    const anmfPayloadStart = 30 + 8;
+    offsetOverflowWebp[anmfPayloadStart] =
+        5; // frameX = 2 * 5 = 10 -> 10 + 1 > 10
+    expect(
+      HanassikStore.inspectImageBytes(offsetOverflowWebp).isValid,
+      isFalse,
+    );
+    final smuggledInnerVp8lWebp = _animatedWebpWithInnerVp8l(
+      canvasWidth: 10,
+      canvasHeight: 10,
+      frameWidth: 10,
+      frameHeight: 10,
+      innerWidth: 20,
+      innerHeight: 10,
+    );
+    expect(
+      HanassikStore.inspectImageBytes(smuggledInnerVp8lWebp).isValid,
+      isFalse,
+    );
+
+    // 4. JPEG duplicate SOF smuggling
+    final singleSof = _minimalJpeg(10, 10);
+    final sofBody = singleSof.sublist(2, singleSof.length - 2);
+    final dupSofJpeg = Uint8List.fromList([
+      0xFF,
+      0xD8,
+      ...sofBody,
+      ...sofBody,
+      0xFF,
+      0xD9,
+    ]);
+    expect(HanassikStore.inspectImageBytes(dupSofJpeg).isValid, isFalse);
+
+    // 5. BMP pixel offset past end of file
+    final badOffsetBmp = _minimalBmp(16, 16);
+    ByteData.sublistView(badOffsetBmp).setUint32(10, 100, Endian.little);
+    expect(HanassikStore.inspectImageBytes(badOffsetBmp).isValid, isFalse);
+  });
+
+  test(
+      'inspectImageBytes enforces GIF trailer, frame bounds, GCE format, and sub-block cap',
+      () {
+    // Missing 0x3B trailer
+    final fullGif = _minimalGif(10, 10, frames: 1);
+    final noTrailerGif = fullGif.sublist(0, fullGif.length - 1);
+    expect(HanassikStore.inspectImageBytes(noTrailerGif).isValid, isFalse);
+
+    // Frame larger than logical screen (1x1 canvas, 10x10 frame)
+    final oversizedFrameGif = _minimalGif(10, 10, frames: 1);
+    ByteData.sublistView(oversizedFrameGif)
+      ..setUint16(6, 1, Endian.little)
+      ..setUint16(8, 1, Endian.little);
+    expect(HanassikStore.inspectImageBytes(oversizedFrameGif).isValid, isFalse);
+
+    // Invalid LZW minimum code size (0)
+    final badLzwGif = _minimalGif(10, 10, frames: 1);
+    // Header (13) + GCE (8) + Image Descriptor (10) = offset 31 is LZW min code size
+    badLzwGif[31] = 0;
+    expect(HanassikStore.inspectImageBytes(badLzwGif).isValid, isFalse);
+
+    // Malformed GCE (missing 0x00 terminator)
+    final badGceGif = _minimalGif(10, 10, frames: 1);
+    badGceGif[13 + 7] = 1;
+    expect(HanassikStore.inspectImageBytes(badGceGif).isValid, isFalse);
+
+    // Sub-block cap exceeded (> maxGifSubBlocks)
+    final subBlockStorm = BytesBuilder()..add(ascii.encode('GIF89a'));
+    final lsd = ByteData(7)
+      ..setUint16(0, 10, Endian.little)
+      ..setUint16(2, 10, Endian.little);
+    subBlockStorm.add(lsd.buffer.asUint8List());
+    final desc = ByteData(10)
+      ..setUint8(0, 0x2C)
+      ..setUint16(5, 10, Endian.little)
+      ..setUint16(7, 10, Endian.little);
+    subBlockStorm
+      ..add(desc.buffer.asUint8List())
+      ..addByte(2); // LZW min code size
+    for (var i = 0; i <= HanassikStore.maxGifSubBlocks; i++) {
+      subBlockStorm
+        ..addByte(1)
+        ..addByte(0x4C);
+    }
+    subBlockStorm
+      ..addByte(0)
+      ..addByte(0x3B);
+    expect(
+      HanassikStore.inspectImageBytes(subBlockStorm.takeBytes()).isValid,
+      isFalse,
+    );
+  });
+
+  test('validates canonical base64 and decoded length before decoding', () {
+    expect(WorkAttachment.validatedDecodedLength('AA=='), 1);
+    expect(WorkAttachment.validatedDecodedLength('AAA='), 2);
+    expect(WorkAttachment.validatedDecodedLength('AAAA'), 3);
+
+    // Rejects malformed / non-canonical encodings
+    expect(WorkAttachment.validatedDecodedLength(''), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AAA'), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AA =='), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AA\n=='), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AA-_'), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AA=A'), isNull);
+    expect(WorkAttachment.validatedDecodedLength('A==='), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AB=='), isNull);
+    expect(WorkAttachment.validatedDecodedLength('AAB='), isNull);
+
+    // Boundary: maxAttachmentBytes = 2 MiB (2097152 % 3 == 2 -> 1 '=' padding)
+    final oneByteTooLarge = 'A' * HanassikStore.maxAttachmentEncodedLength;
+    expect(
+      WorkAttachment.validatedDecodedLength(
+        oneByteTooLarge,
+        maxDecodedBytes: HanassikStore.maxAttachmentBytes,
+      ),
+      isNull,
+    );
+    expect(HanassikStore.tryDecodeAttachmentBase64(oneByteTooLarge), isNull);
+
+    final exactMax = '${'A' * (HanassikStore.maxAttachmentEncodedLength - 1)}=';
+    expect(
+      WorkAttachment.validatedDecodedLength(
+        exactMax,
+        maxDecodedBytes: HanassikStore.maxAttachmentBytes,
+      ),
+      HanassikStore.maxAttachmentBytes,
+    );
+
+    final nonCanonicalAttachment = WorkAttachment(
+      id: 'bad-b64',
+      name: 'bad.txt',
+      dataBase64: 'AB==',
+    );
+    expect(() => nonCanonicalAttachment.byteLength, throwsFormatException);
+    expect(() => nonCanonicalAttachment.bytes, throwsFormatException);
+
+    final validAttachment = WorkAttachment(
+      id: 'ok-b64',
+      name: 'ok.txt',
+      dataBase64: 'AA==',
+    );
+    expect(validAttachment.byteLength, 1);
+    expect(validAttachment.bytes, Uint8List.fromList([0]));
+  });
+
+  test(
+      'prevents duplicate ID shadowing across invalid entries and repairs run/attachment state',
+      () async {
+    final bigValidPng = base64Encode(_minimalPng(4000, 4000));
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: jsonEncode([
+        {
+          'id': 'keep-tpl',
+          'title': '   ', // invalid template attempting to shadow keep-tpl
+          'steps': ['단계'],
+        },
+        {
+          'id': 'keep-tpl',
+          'title': '유효 템플릿',
+          'steps': ['단계'],
+        },
+        {
+          'id': 'keep-tpl', // duplicate valid template ID must be reassigned
+          'title': '중복 템플릿',
+          'steps': ['단계'],
+        },
+      ]),
+      _runsKey: jsonEncode([
+        {
+          'id': 'keep-run',
+          'templateTitle': '', // invalid run attempting to shadow keep-run
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T10:00:00.000Z',
+        },
+        {
+          'id': 'keep-run',
+          'title': '진행 업무',
+          'templateTitle': '유효 템플릿',
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T10:00:00.000Z',
+          'endedAt': '2026-06-24T11:00:00.000Z', // invalid on incomplete run
+          'attachments': [
+            {
+              'id': 'keep-att',
+              'name': 'broken.txt',
+              'dataBase64':
+                  'AB==', // non-canonical base64 attempting to shadow keep-att
+            },
+            {
+              'id': 'keep-att',
+              'name': '  valid.txt  ',
+              'dataBase64': '  AA==  ',
+              'mimeType': 123, // corrupt non-string mimeType
+            },
+            {
+              'id': 'img-1',
+              'name': 'a.png',
+              'dataBase64': bigValidPng,
+              'mimeType': 'image/png',
+            },
+            {
+              'id': 'img-2',
+              'name': 'b.png',
+              'dataBase64': bigValidPng,
+              'mimeType': 'image/png',
+            },
+            {
+              'id': 'after-budget',
+              'name': 'over-budget.png',
+              'dataBase64': _oneByOnePngBase64,
+              'mimeType': 'image/png',
+            },
+            {
+              'id': 'after-budget',
+              'name': 'note.txt',
+              'dataBase64': 'AA==',
+              'mimeType': 'text/plain',
+            },
+          ],
+        },
+        {
+          'id': 'done-run',
+          'title': '완료 업무',
+          'templateTitle': '유효 템플릿',
+          'steps': ['확인'],
+          'checked': [true],
+          'startedAt': '2026-06-24T10:00:00.000Z',
+          'endedAt': '2026-06-24T09:00:00.000Z', // before startedAt -> clamped
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+    expect(store.recoveredFromStorage, isTrue);
+
+    expect(store.templates, hasLength(2));
+    expect(store.templates[0].id, 'keep-tpl');
+    expect(store.templates[1].id, isNot('keep-tpl'));
+
+    expect(store.runs, hasLength(2));
+    final activeRun = store.runs[0];
+    expect(activeRun.id, 'keep-run');
+    expect(activeRun.endedAt, isNull);
+    expect(
+      activeRun.attachments.map((a) => a.id),
+      ['keep-att', 'img-1', 'img-2', 'after-budget'],
+    );
+    expect(activeRun.attachments[0].name, 'valid.txt');
+    expect(activeRun.attachments[0].dataBase64, 'AA==');
+    expect(activeRun.attachments[0].mimeType, isNull);
+
+    final doneRun = store.runs[1];
+    expect(doneRun.endedAt, DateTime.parse('2026-06-24T10:00:00.000Z'));
+
+    // WorkRun.fromJson safely ignores non-string-keyed maps and deduplicates IDs
+    final parsedRun = WorkRun.fromJson({
+      'id': 'direct',
+      'templateTitle': '직접 파싱',
+      'steps': ['확인'],
+      'checked': [false],
+      'startedAt': '2026-06-24T10:00:00.000Z',
+      'attachments': [
+        {1: 'non-string-key'},
+        {'id': 'dup', 'name': 'first.txt', 'dataBase64': 'AA=='},
+        {'id': 'dup', 'name': 'second.txt', 'dataBase64': 'AA=='},
+      ],
+    });
+    expect(parsedRun.attachments, hasLength(1));
+    expect(parsedRun.attachments.single.name, 'first.txt');
+  });
 }
 
 String _repeat(String value, int count) {
@@ -982,6 +1327,78 @@ Uint8List _minimalAnimatedWebp(int width, int height, {required int frames}) {
       ..add((ByteData(4)..setUint32(0, 16, Endian.little)).buffer.asUint8List())
       ..add(List<int>.filled(16, 0));
   }
+  final bodyBytes = body.takeBytes();
+  return (BytesBuilder()
+        ..add(ascii.encode('RIFF'))
+        ..add(
+          (ByteData(4)..setUint32(0, bodyBytes.length, Endian.little))
+              .buffer
+              .asUint8List(),
+        )
+        ..add(bodyBytes))
+      .takeBytes();
+}
+
+Uint8List _animatedWebpWithInnerVp8l({
+  required int canvasWidth,
+  required int canvasHeight,
+  required int frameWidth,
+  required int frameHeight,
+  required int innerWidth,
+  required int innerHeight,
+}) {
+  final innerBits =
+      ((innerWidth - 1) & 0x3FFF) | (((innerHeight - 1) & 0x3FFF) << 14);
+  final vp8lPayload = ByteData(5)
+    ..setUint8(0, 0x2F)
+    ..setUint32(1, innerBits, Endian.little);
+  final anmfPayload = BytesBuilder()
+    ..add([
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      (frameWidth - 1) & 0xFF,
+      ((frameWidth - 1) >> 8) & 0xFF,
+      ((frameWidth - 1) >> 16) & 0xFF,
+      (frameHeight - 1) & 0xFF,
+      ((frameHeight - 1) >> 8) & 0xFF,
+      ((frameHeight - 1) >> 16) & 0xFF,
+      10,
+      0,
+      0,
+      0,
+    ])
+    ..add(ascii.encode('VP8L'))
+    ..add((ByteData(4)..setUint32(0, 5, Endian.little)).buffer.asUint8List())
+    ..add(vp8lPayload.buffer.asUint8List())
+    ..addByte(0); // pad odd chunk length
+  final anmfBytes = anmfPayload.takeBytes();
+  final body = BytesBuilder()
+    ..add(ascii.encode('WEBP'))
+    ..add(ascii.encode('VP8X'))
+    ..add((ByteData(4)..setUint32(0, 10, Endian.little)).buffer.asUint8List())
+    ..add([
+      0x02,
+      0,
+      0,
+      0,
+      (canvasWidth - 1) & 0xFF,
+      ((canvasWidth - 1) >> 8) & 0xFF,
+      ((canvasWidth - 1) >> 16) & 0xFF,
+      (canvasHeight - 1) & 0xFF,
+      ((canvasHeight - 1) >> 8) & 0xFF,
+      ((canvasHeight - 1) >> 16) & 0xFF,
+    ])
+    ..add(ascii.encode('ANMF'))
+    ..add(
+      (ByteData(4)..setUint32(0, anmfBytes.length, Endian.little))
+          .buffer
+          .asUint8List(),
+    )
+    ..add(anmfBytes);
   final bodyBytes = body.takeBytes();
   return (BytesBuilder()
         ..add(ascii.encode('RIFF'))

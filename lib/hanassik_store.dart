@@ -15,6 +15,7 @@ class ImageHeaderInspection {
     this.height = 0,
     this.frameCount = 0,
     this.durationMs = 0,
+    this.totalPixels = 0,
   });
 
   const ImageHeaderInspection.notImage()
@@ -29,6 +30,7 @@ class ImageHeaderInspection {
     required int height,
     int frameCount = 1,
     int durationMs = 0,
+    int? totalPixels,
   }) : this._(
           isRecognizedImage: true,
           isValid: true,
@@ -37,6 +39,7 @@ class ImageHeaderInspection {
           height: height,
           frameCount: frameCount,
           durationMs: durationMs,
+          totalPixels: totalPixels ?? width * height,
         );
 
   final bool isRecognizedImage;
@@ -46,6 +49,7 @@ class ImageHeaderInspection {
   final int height;
   final int frameCount;
   final int durationMs;
+  final int totalPixels;
 
   int get pixelCount => width * height;
 }
@@ -63,6 +67,7 @@ class HanassikStore extends ChangeNotifier {
   static const maxStepsPerTemplate = 20;
   static const maxAttachmentsPerRun = 5;
   static const maxAttachmentBytes = 2 * 1024 * 1024;
+  static const maxAttachmentEncodedLength = 4 * ((maxAttachmentBytes + 2) ~/ 3);
   static const maxTotalAttachmentEncodedBytes =
       4 * ((20 * 1024 * 1024 + 2) ~/ 3);
   static const maxImageDimension = 4096;
@@ -70,6 +75,7 @@ class HanassikStore extends ChangeNotifier {
   static const maxImagePixelsPerRun = 32000000;
   static const maxImageFrames = 60;
   static const maxImageDurationMs = 15000;
+  static const maxGifSubBlocks = 16384;
   static const maxPreviewWidth = 396;
   static const maxPreviewHeight = 258;
   static const maxSavedTemplates = 100;
@@ -143,7 +149,12 @@ class HanassikStore extends ChangeNotifier {
   }
 
   Future<void> addTemplate(String title, List<String> steps) async {
-    final template = _buildTemplate(title: title, steps: steps);
+    final existingIds = {for (final item in templates) item.id};
+    final template = _buildTemplate(
+      title: title,
+      steps: steps,
+      id: _uniqueNewId(existingIds),
+    );
     if (template == null) {
       return;
     }
@@ -220,9 +231,10 @@ class HanassikStore extends ChangeNotifier {
         _normalizeOptionalText(note, maxRunNoteLength, allowNewlines: true) ??
             '';
 
+    final existingRunIds = {for (final item in runs) item.id};
     final nextRuns = [
       WorkRun(
-        id: _newId(),
+        id: _uniqueNewId(existingRunIds),
         title: normalizedTitle,
         templateTitle: normalizedTemplate.title,
         note: normalizedNote,
@@ -322,12 +334,12 @@ class HanassikStore extends ChangeNotifier {
         break;
       }
 
-      final normalized = _normalizeAttachment(attachment, seenIds);
+      final normalized = _normalizeAttachment(
+        attachment,
+        seenIds,
+        remainingImagePixels: maxImagePixelsPerRun - totalImagePixels,
+      );
       if (normalized == null) {
-        continue;
-      }
-      if (normalized.imagePixels > 0 &&
-          totalImagePixels + normalized.imagePixels > maxImagePixelsPerRun) {
         continue;
       }
       totalImagePixels += normalized.imagePixels;
@@ -645,9 +657,6 @@ class HanassikStore extends ChangeNotifier {
 
     var recovered = false;
 
-    final id = _normalizeId(json['id'], seenIds);
-    recovered = recovered || id.recovered;
-
     final templateTitle = _normalizeRequiredText(
       json['templateTitle'],
       maxTitleLength,
@@ -726,8 +735,23 @@ class HanassikStore extends ChangeNotifier {
     recovered = recovered || startedAt.recovered;
     final endedAt = _normalizeEndedAt(json['endedAt']);
     recovered = recovered || endedAt.recovered;
+    var resolvedEndedAt = endedAt.value;
+    final isDone = checked.every((item) => item);
+    if (!isDone && resolvedEndedAt != null) {
+      resolvedEndedAt = null;
+      recovered = true;
+    } else if (isDone &&
+        resolvedEndedAt != null &&
+        resolvedEndedAt.isBefore(startedAt.value)) {
+      resolvedEndedAt = startedAt.value;
+      recovered = true;
+    }
+
     final attachments = _normalizeAttachments(json['attachments']);
     recovered = recovered || attachments.recovered;
+
+    final id = _normalizeId(json['id'], seenIds);
+    recovered = recovered || id.recovered;
 
     return _StorageItem(
       WorkRun(
@@ -739,7 +763,7 @@ class HanassikStore extends ChangeNotifier {
         checked: checked,
         attachments: attachments.values,
         startedAt: startedAt.value,
-        endedAt: endedAt.value,
+        endedAt: resolvedEndedAt,
       ),
       recovered,
     );
@@ -848,16 +872,15 @@ class HanassikStore extends ChangeNotifier {
         continue;
       }
 
-      final attachment = _normalizeAttachment(
-        WorkAttachment.fromJson(json),
-        seenIds,
+      final attachment = _normalizeAttachmentFields(
+        rawId: json['id'],
+        rawName: json['name'],
+        rawDataBase64: json['dataBase64'],
+        rawMimeType: json['mimeType'],
+        seenIds: seenIds,
+        remainingImagePixels: maxImagePixelsPerRun - totalImagePixels,
       );
       if (attachment == null) {
-        recovered = true;
-        continue;
-      }
-      if (attachment.imagePixels > 0 &&
-          totalImagePixels + attachment.imagePixels > maxImagePixelsPerRun) {
         recovered = true;
         continue;
       }
@@ -870,19 +893,39 @@ class HanassikStore extends ChangeNotifier {
     return _StorageList(attachments, recovered);
   }
 
+  static Uint8List? tryDecodeAttachmentBase64(String dataBase64) {
+    final decodedLength = WorkAttachment.validatedDecodedLength(
+      dataBase64,
+      maxDecodedBytes: maxAttachmentBytes,
+    );
+    if (decodedLength == null) {
+      return null;
+    }
+    try {
+      final bytes = base64Decode(dataBase64);
+      if (bytes.lengthInBytes != decodedLength ||
+          bytes.lengthInBytes > maxAttachmentBytes) {
+        return null;
+      }
+      return bytes;
+    } on FormatException {
+      return null;
+    }
+  }
+
   static int runImagePixelCount(List<WorkAttachment> attachments) {
     var total = 0;
     for (final attachment in attachments) {
       if (!attachment.isImage) {
         continue;
       }
-      try {
-        final inspection = inspectImageBytes(attachment.bytes);
-        if (inspection.isValid) {
-          total += inspection.pixelCount;
-        }
-      } on FormatException {
+      final bytes = tryDecodeAttachmentBase64(attachment.dataBase64);
+      if (bytes == null) {
         continue;
+      }
+      final inspection = inspectImageBytes(bytes);
+      if (inspection.isValid) {
+        total += inspection.totalPixels;
       }
     }
     return total;
@@ -953,7 +996,13 @@ class HanassikStore extends ChangeNotifier {
     }
     final width = data.getUint32(16, Endian.big);
     final height = data.getUint32(20, Endian.big);
-    if (!_isWithinDimensionBounds(width, height)) {
+    final compression = bytes[26];
+    final filter = bytes[27];
+    final interlace = bytes[28];
+    if (compression != 0 ||
+        filter != 0 ||
+        interlace > 1 ||
+        !_isWithinDimensionBounds(width, height)) {
       return const ImageHeaderInspection.invalid(mime);
     }
 
@@ -961,6 +1010,7 @@ class HanassikStore extends ChangeNotifier {
     var chunks = 0;
     var frameCount = 1;
     var fctlCount = 0;
+    var cumulativeFramePixels = 0;
     var durationMs = 0;
     var hasActl = false;
     var sawStopChunk = false;
@@ -977,7 +1027,9 @@ class HanassikStore extends ChangeNotifier {
           return const ImageHeaderInspection.invalid(mime);
         }
         final numFrames = data.getUint32(offset + 8, Endian.big);
-        if (numFrames <= 0 || numFrames > maxImageFrames) {
+        if (numFrames <= 0 ||
+            numFrames > maxImageFrames ||
+            width * height * numFrames > maxImagePixels) {
           return const ImageHeaderInspection.invalid(mime);
         }
         frameCount = numFrames;
@@ -1003,6 +1055,10 @@ class HanassikStore extends ChangeNotifier {
             yOffset > height - fh) {
           return const ImageHeaderInspection.invalid(mime);
         }
+        cumulativeFramePixels += fw * fh;
+        if (cumulativeFramePixels > maxImagePixels) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
         final delayNum = data.getUint16(offset + 28, Endian.big);
         final delayDen = data.getUint16(offset + 30, Endian.big);
         final den = delayDen == 0 ? 100 : delayDen;
@@ -1025,12 +1081,18 @@ class HanassikStore extends ChangeNotifier {
       return const ImageHeaderInspection.invalid(mime);
     }
 
+    final totalPixels = max(width * height * frameCount, cumulativeFramePixels);
+    if (totalPixels > maxImagePixels) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
     return ImageHeaderInspection.valid(
       mimeType: mime,
       width: width,
       height: height,
       frameCount: frameCount,
       durationMs: durationMs,
+      totalPixels: totalPixels,
     );
   }
 
@@ -1039,6 +1101,8 @@ class HanassikStore extends ChangeNotifier {
     final data = ByteData.sublistView(bytes);
     var offset = 2;
     var markers = 0;
+    int? sofWidth;
+    int? sofHeight;
     while (offset < bytes.length && markers < 512) {
       if (bytes[offset] != 0xFF) {
         return const ImageHeaderInspection.invalid(mime);
@@ -1073,7 +1137,7 @@ class HanassikStore extends ChangeNotifier {
           marker != 0xC8 &&
           marker != 0xCC;
       if (isSof) {
-        if (segLen < 8) {
+        if (sofWidth != null || segLen < 8) {
           return const ImageHeaderInspection.invalid(mime);
         }
         final height = data.getUint16(offset + 3, Endian.big);
@@ -1081,15 +1145,19 @@ class HanassikStore extends ChangeNotifier {
         if (!_isWithinDimensionBounds(width, height)) {
           return const ImageHeaderInspection.invalid(mime);
         }
-        return ImageHeaderInspection.valid(
-          mimeType: mime,
-          width: width,
-          height: height,
-        );
+        sofWidth = width;
+        sofHeight = height;
       }
       offset += segLen;
     }
-    return const ImageHeaderInspection.invalid(mime);
+    if (sofWidth == null || sofHeight == null) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+    return ImageHeaderInspection.valid(
+      mimeType: mime,
+      width: sofWidth,
+      height: sofHeight,
+    );
   }
 
   static ImageHeaderInspection _inspectGif(Uint8List bytes) {
@@ -1111,11 +1179,15 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var frameCount = 0;
+    var cumulativeFramePixels = 0;
     var durationMs = 0;
     var blocks = 0;
+    var remainingSubBlocks = maxGifSubBlocks;
+    var sawTrailer = false;
     while (offset < bytes.length && blocks < 1024) {
       final introducer = bytes[offset];
       if (introducer == 0x3B) {
+        sawTrailer = true;
         break;
       }
       blocks++;
@@ -1124,44 +1196,77 @@ class HanassikStore extends ChangeNotifier {
           return const ImageHeaderInspection.invalid(mime);
         }
         frameCount++;
-        if (frameCount > maxImageFrames) {
+        if (frameCount > maxImageFrames ||
+            width * height * frameCount > maxImagePixels) {
           return const ImageHeaderInspection.invalid(mime);
         }
+        final left = data.getUint16(offset + 1, Endian.little);
+        final top = data.getUint16(offset + 3, Endian.little);
         final fw = data.getUint16(offset + 5, Endian.little);
         final fh = data.getUint16(offset + 7, Endian.little);
-        if (!_isWithinDimensionBounds(fw, fh)) {
+        if (!_isWithinDimensionBounds(fw, fh) ||
+            left > width - fw ||
+            top > height - fh) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        cumulativeFramePixels += fw * fh;
+        if (cumulativeFramePixels > maxImagePixels) {
           return const ImageHeaderInspection.invalid(mime);
         }
         final lctPacked = bytes[offset + 9];
         final lctSize =
             (lctPacked & 0x80) != 0 ? 3 * (1 << ((lctPacked & 0x07) + 1)) : 0;
-        offset += 10 + lctSize + 1;
-        offset = _skipGifSubBlocks(bytes, offset);
-        if (offset < 0) {
+        final lzwOffset = offset + 10 + lctSize;
+        if (lzwOffset >= bytes.length) {
           return const ImageHeaderInspection.invalid(mime);
         }
+        final lzwMinCodeSize = bytes[lzwOffset];
+        if (lzwMinCodeSize < 2 || lzwMinCodeSize > 12) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        final skipped =
+            _skipGifSubBlocks(bytes, lzwOffset + 1, remainingSubBlocks);
+        if (skipped == null) {
+          return const ImageHeaderInspection.invalid(mime);
+        }
+        offset = skipped.nextOffset;
+        remainingSubBlocks = skipped.remainingSubBlocks;
       } else if (introducer == 0x21) {
         if (offset + 2 > bytes.length) {
           return const ImageHeaderInspection.invalid(mime);
         }
         final label = bytes[offset + 1];
         offset += 2;
-        if (label == 0xF9 && offset + 6 <= bytes.length && bytes[offset] == 4) {
+        if (label == 0xF9) {
+          if (offset + 6 > bytes.length ||
+              bytes[offset] != 4 ||
+              bytes[offset + 5] != 0) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
           final delayCs = data.getUint16(offset + 2, Endian.little);
           durationMs += delayCs * 10;
           if (durationMs > maxImageDurationMs) {
             return const ImageHeaderInspection.invalid(mime);
           }
-        }
-        offset = _skipGifSubBlocks(bytes, offset);
-        if (offset < 0) {
-          return const ImageHeaderInspection.invalid(mime);
+          offset += 6;
+        } else {
+          final skipped = _skipGifSubBlocks(bytes, offset, remainingSubBlocks);
+          if (skipped == null) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+          offset = skipped.nextOffset;
+          remainingSubBlocks = skipped.remainingSubBlocks;
         }
       } else {
         return const ImageHeaderInspection.invalid(mime);
       }
     }
-    if (frameCount == 0 || blocks >= 1024) {
+    if (!sawTrailer || frameCount == 0) {
+      return const ImageHeaderInspection.invalid(mime);
+    }
+
+    final totalPixels = max(width * height * frameCount, cumulativeFramePixels);
+    if (totalPixels > maxImagePixels) {
       return const ImageHeaderInspection.invalid(mime);
     }
 
@@ -1171,24 +1276,31 @@ class HanassikStore extends ChangeNotifier {
       height: height,
       frameCount: frameCount,
       durationMs: durationMs,
+      totalPixels: totalPixels,
     );
   }
 
-  static int _skipGifSubBlocks(Uint8List bytes, int offset) {
-    if (offset > bytes.length) {
-      return -1;
+  static _GifSubBlockResult? _skipGifSubBlocks(
+    Uint8List bytes,
+    int offset,
+    int maxSubBlocks,
+  ) {
+    if (offset > bytes.length || maxSubBlocks < 0) {
+      return null;
     }
+    var remaining = maxSubBlocks;
     while (offset < bytes.length) {
       final subLen = bytes[offset++];
       if (subLen == 0) {
-        return offset;
+        return _GifSubBlockResult(offset, remaining);
       }
-      if (subLen > bytes.length - offset) {
-        return -1;
+      if (remaining == 0 || subLen > bytes.length - offset) {
+        return null;
       }
+      remaining--;
       offset += subLen;
     }
-    return -1;
+    return null;
   }
 
   static ImageHeaderInspection _inspectWebp(Uint8List bytes) {
@@ -1250,7 +1362,9 @@ class HanassikStore extends ChangeNotifier {
       var offset = 30;
       var chunks = 0;
       var frameCount = 0;
+      var cumulativeFramePixels = 0;
       var durationMs = 0;
+      var sawStillImage = false;
       while (offset + 8 <= bytes.length && chunks < 512) {
         chunks++;
         final tag = data.getUint32(offset, Endian.big);
@@ -1266,21 +1380,42 @@ class HanassikStore extends ChangeNotifier {
             return const ImageHeaderInspection.invalid(mime);
           }
           frameCount++;
-          if (frameCount > maxImageFrames) {
+          if (frameCount > maxImageFrames ||
+              width * height * frameCount > maxImagePixels) {
             return const ImageHeaderInspection.invalid(mime);
           }
           final p = offset + 8;
+          final frameX =
+              2 * (bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16));
+          final frameY =
+              2 * (bytes[p + 3] | (bytes[p + 4] << 8) | (bytes[p + 5] << 16));
           final frameWidth =
               1 + (bytes[p + 6] | (bytes[p + 7] << 8) | (bytes[p + 8] << 16));
           final frameHeight =
               1 + (bytes[p + 9] | (bytes[p + 10] << 8) | (bytes[p + 11] << 16));
-          if (!_isWithinDimensionBounds(frameWidth, frameHeight)) {
+          if (!_isWithinDimensionBounds(frameWidth, frameHeight) ||
+              frameX > width - frameWidth ||
+              frameY > height - frameHeight) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+          cumulativeFramePixels += frameWidth * frameHeight;
+          if (cumulativeFramePixels > maxImagePixels) {
             return const ImageHeaderInspection.invalid(mime);
           }
           final frameDur =
               bytes[p + 12] | (bytes[p + 13] << 8) | (bytes[p + 14] << 16);
           durationMs += frameDur;
           if (durationMs > maxImageDurationMs) {
+            return const ImageHeaderInspection.invalid(mime);
+          }
+          if (!_validateWebpAnmfSubChunks(
+            bytes,
+            data,
+            p + 16,
+            p + len,
+            frameWidth,
+            frameHeight,
+          )) {
             return const ImageHeaderInspection.invalid(mime);
           }
         } else if (tag == 0x56503820) {
@@ -1293,9 +1428,10 @@ class HanassikStore extends ChangeNotifier {
           }
           final fw = data.getUint16(offset + 14, Endian.little) & 0x3FFF;
           final fh = data.getUint16(offset + 16, Endian.little) & 0x3FFF;
-          if (!_isWithinDimensionBounds(fw, fh)) {
+          if (!_isWithinDimensionBounds(fw, fh) || fw > width || fh > height) {
             return const ImageHeaderInspection.invalid(mime);
           }
+          sawStillImage = true;
         } else if (tag == 0x5650384C) {
           // VP8L (lossless) inside VP8X
           if (len < 5 || bytes[offset + 8] != 0x2F) {
@@ -1304,24 +1440,84 @@ class HanassikStore extends ChangeNotifier {
           final bits = data.getUint32(offset + 9, Endian.little);
           final fw = (bits & 0x3FFF) + 1;
           final fh = ((bits >> 14) & 0x3FFF) + 1;
-          if (!_isWithinDimensionBounds(fw, fh)) {
+          if (!_isWithinDimensionBounds(fw, fh) || fw > width || fh > height) {
             return const ImageHeaderInspection.invalid(mime);
           }
+          sawStillImage = true;
         }
         offset += 8 + padded;
       }
-      if (chunks >= 512 || (isAnimated && frameCount == 0)) {
+      if (chunks >= 512 || (isAnimated ? frameCount == 0 : !sawStillImage)) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
+      final resolvedFrames = isAnimated ? frameCount : 1;
+      final totalPixels = isAnimated
+          ? max(width * height * resolvedFrames, cumulativeFramePixels)
+          : width * height;
+      if (totalPixels > maxImagePixels) {
         return const ImageHeaderInspection.invalid(mime);
       }
       return ImageHeaderInspection.valid(
         mimeType: mime,
         width: width,
         height: height,
-        frameCount: isAnimated ? frameCount : 1,
+        frameCount: resolvedFrames,
         durationMs: durationMs,
+        totalPixels: totalPixels,
       );
     }
     return const ImageHeaderInspection.invalid(mime);
+  }
+
+  static bool _validateWebpAnmfSubChunks(
+    Uint8List bytes,
+    ByteData data,
+    int start,
+    int end,
+    int frameWidth,
+    int frameHeight,
+  ) {
+    var subOffset = start;
+    var subChunks = 0;
+    while (subOffset + 8 <= end && subChunks < 16) {
+      subChunks++;
+      final subTag = data.getUint32(subOffset, Endian.big);
+      final subLen = data.getUint32(subOffset + 4, Endian.little);
+      final subPadded = subLen + (subLen & 1);
+      if (subLen > end - subOffset - 8) {
+        return false;
+      }
+      if (subTag == 0x56503820) {
+        if (subLen < 10 ||
+            bytes[subOffset + 11] != 0x9D ||
+            bytes[subOffset + 12] != 0x01 ||
+            bytes[subOffset + 13] != 0x2A) {
+          return false;
+        }
+        final fw = data.getUint16(subOffset + 14, Endian.little) & 0x3FFF;
+        final fh = data.getUint16(subOffset + 16, Endian.little) & 0x3FFF;
+        if (!_isWithinDimensionBounds(fw, fh) ||
+            fw > frameWidth ||
+            fh > frameHeight) {
+          return false;
+        }
+      } else if (subTag == 0x5650384C) {
+        if (subLen < 5 || bytes[subOffset + 8] != 0x2F) {
+          return false;
+        }
+        final bits = data.getUint32(subOffset + 9, Endian.little);
+        final fw = (bits & 0x3FFF) + 1;
+        final fh = ((bits >> 14) & 0x3FFF) + 1;
+        if (!_isWithinDimensionBounds(fw, fh) ||
+            fw > frameWidth ||
+            fh > frameHeight) {
+          return false;
+        }
+      }
+      final advance = subPadded <= end - subOffset - 8 ? subPadded : subLen;
+      subOffset += 8 + advance;
+    }
+    return subChunks < 16;
   }
 
   static ImageHeaderInspection _inspectBmp(Uint8List bytes) {
@@ -1330,14 +1526,20 @@ class HanassikStore extends ChangeNotifier {
       return const ImageHeaderInspection.invalid(mime);
     }
     final data = ByteData.sublistView(bytes);
+    final pixelOffset = data.getUint32(10, Endian.little);
     final dibSize = data.getUint32(14, Endian.little);
     int width;
     int height;
     if (dibSize == 12) {
+      if (pixelOffset > bytes.length) {
+        return const ImageHeaderInspection.invalid(mime);
+      }
       width = data.getUint16(18, Endian.little);
       height = data.getUint16(20, Endian.little);
     } else if (dibSize >= 40) {
-      if (bytes.length < 54 || dibSize > bytes.length - 14) {
+      if (bytes.length < 54 ||
+          dibSize > bytes.length - 14 ||
+          pixelOffset > bytes.length) {
         return const ImageHeaderInspection.invalid(mime);
       }
       width = data.getInt32(18, Endian.little);
@@ -1402,53 +1604,77 @@ class HanassikStore extends ChangeNotifier {
 
   static _NormalizedAttachment? _normalizeAttachment(
     WorkAttachment attachment,
-    Set<String> seenIds,
-  ) {
+    Set<String> seenIds, {
+    required int remainingImagePixels,
+  }) {
+    return _normalizeAttachmentFields(
+      rawId: attachment.id,
+      rawName: attachment.name,
+      rawDataBase64: attachment.dataBase64,
+      rawMimeType: attachment.mimeType,
+      seenIds: seenIds,
+      remainingImagePixels: remainingImagePixels,
+    );
+  }
+
+  static _NormalizedAttachment? _normalizeAttachmentFields({
+    required Object? rawId,
+    required Object? rawName,
+    required Object? rawDataBase64,
+    required Object? rawMimeType,
+    required Set<String> seenIds,
+    required int remainingImagePixels,
+  }) {
+    if (rawName is! String || rawDataBase64 is! String) {
+      return null;
+    }
+
     var recovered = false;
 
-    final id = _normalizeId(attachment.id, seenIds);
-    recovered = recovered || id.recovered;
-
-    final sanitizedName = sanitizeAttachmentName(attachment.name);
+    final sanitizedName = sanitizeAttachmentName(rawName);
     if (sanitizedName == null) {
       return null;
     }
-    recovered = recovered || sanitizedName != attachment.name;
+    recovered = recovered || sanitizedName != rawName;
 
-    final dataBase64 = attachment.dataBase64.trim();
-    if (dataBase64.isEmpty ||
-        dataBase64.length > 4 * ((maxAttachmentBytes + 2) ~/ 3)) {
+    final dataBase64 = rawDataBase64.trim();
+    if (dataBase64.isEmpty || dataBase64.length > maxAttachmentEncodedLength) {
       return null;
     }
-    recovered = recovered || dataBase64 != attachment.dataBase64;
+    recovered = recovered || dataBase64 != rawDataBase64;
 
-    final Uint8List bytes;
-    try {
-      bytes = base64Decode(dataBase64);
-      if (bytes.isEmpty || bytes.lengthInBytes > maxAttachmentBytes) {
-        return null;
+    final bytes = tryDecodeAttachmentBase64(dataBase64);
+    if (bytes == null) {
+      return null;
+    }
+
+    String? mimeType;
+    if (rawMimeType != null) {
+      if (rawMimeType is! String) {
+        recovered = true;
+      } else {
+        final normalizedMime = rawMimeType.trim().toLowerCase();
+        recovered = recovered || normalizedMime != rawMimeType;
+        if (normalizedMime.isEmpty) {
+          recovered = true;
+        } else {
+          mimeType = normalizedMime;
+        }
       }
-    } on FormatException {
-      return null;
-    }
-
-    var mimeType = attachment.mimeType?.trim().toLowerCase();
-    recovered = recovered || mimeType != attachment.mimeType;
-    if (mimeType != null && mimeType.isEmpty) {
-      mimeType = null;
     }
 
     var imagePixels = 0;
     if (mimeType != null && mimeType.startsWith('image/')) {
       final inspection = inspectImageBytes(bytes);
-      if (!inspection.isValid) {
+      if (!inspection.isValid ||
+          inspection.totalPixels > remainingImagePixels) {
         return null;
       }
       if (mimeType != inspection.mimeType) {
         mimeType = inspection.mimeType;
         recovered = true;
       }
-      imagePixels = inspection.pixelCount;
+      imagePixels = inspection.totalPixels;
     } else if (mimeType != null) {
       if (!allowedNonImageMimeTypes.contains(mimeType) ||
           (mimeType == 'application/pdf' && !_hasPdfMagic(bytes))) {
@@ -1456,6 +1682,9 @@ class HanassikStore extends ChangeNotifier {
         recovered = true;
       }
     }
+
+    final id = _normalizeId(rawId, seenIds);
+    recovered = recovered || id.recovered;
 
     return _NormalizedAttachment(
       WorkAttachment(
@@ -1477,9 +1706,11 @@ class HanassikStore extends ChangeNotifier {
     var id = '';
 
     if (raw is String) {
-      final sanitized = raw.replaceAll(_unsafeSingleLineChars, '').trim();
-      if (sanitized.length <= maxIdLength) {
-        id = sanitized;
+      if (raw.length <= maxIdLength * 2) {
+        final sanitized = raw.replaceAll(_unsafeSingleLineChars, '').trim();
+        if (sanitized.length <= maxIdLength) {
+          id = sanitized;
+        }
       }
       recovered = id != raw;
     } else {
@@ -1488,9 +1719,7 @@ class HanassikStore extends ChangeNotifier {
 
     if (id.isEmpty || seenIds.contains(id)) {
       recovered = true;
-      do {
-        id = _newId();
-      } while (seenIds.contains(id));
+      id = _uniqueNewId(seenIds);
     }
 
     seenIds.add(id);
@@ -1607,11 +1836,26 @@ class HanassikStore extends ChangeNotifier {
 
   static String newId() => _newId();
 
+  static String _uniqueNewId(Set<String> existingIds) {
+    String id;
+    do {
+      id = _newId();
+    } while (existingIds.contains(id));
+    return id;
+  }
+
   static String _newId() {
     _idSequence = (_idSequence + 1) % 1000000;
     final randomPart = _random.nextInt(0x3fffffff).toRadixString(16);
     return '${DateTime.now().microsecondsSinceEpoch}-$_idSequence-$randomPart';
   }
+}
+
+class _GifSubBlockResult {
+  const _GifSubBlockResult(this.nextOffset, this.remainingSubBlocks);
+
+  final int nextOffset;
+  final int remainingSubBlocks;
 }
 
 class _StorageItem<T> {

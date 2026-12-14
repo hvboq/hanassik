@@ -718,4 +718,87 @@ void main() {
     expect(mimeByName['fake.pdf'], isNull);
     expect(mimeByName['real.pdf'], 'application/pdf');
   });
+
+  testWidgets(
+      'rejects animated pixel-flood GIF in picker and safely handles non-canonical base64 preview',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 4000x4000 x 2 frames = 32M cumulative pixels (> 16M single-image cap)
+    final floodGif = BytesBuilder()..add(ascii.encode('GIF89a'));
+    final lsd = ByteData(7)
+      ..setUint16(0, 4000, Endian.little)
+      ..setUint16(2, 4000, Endian.little);
+    floodGif.add(lsd.buffer.asUint8List());
+    for (var i = 0; i < 2; i++) {
+      final desc = ByteData(10)
+        ..setUint8(0, 0x2C)
+        ..setUint16(5, 4000, Endian.little)
+        ..setUint16(7, 4000, Endian.little);
+      floodGif
+        ..add(desc.buffer.asUint8List())
+        ..add(const [2, 2, 0x4C, 0x01, 0]);
+    }
+    floodGif.addByte(0x3B);
+    final floodGifBytes = floodGif.takeBytes();
+
+    final previous = FilePickerPlatform.instance;
+    final picker = TestFilePicker([
+      PlatformFile(
+        name: 'flood.gif',
+        size: floodGifBytes.length,
+        readStream: Stream.value(floodGifBytes),
+      ),
+      PlatformFile(
+        name: 'ok.txt',
+        size: 3,
+        readStream: Stream.value([1, 2, 3]),
+      ),
+    ]);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('flood.gif'), findsNothing);
+    expect(find.text('ok.txt'), findsOneWidget);
+    expect(picker.clearTemporaryFilesCount, 1);
+
+    var removed = false;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: AttachmentTile(
+          attachment: WorkAttachment(
+            id: 'bad-preview',
+            name: 'malformed.png',
+            mimeType: 'image/png',
+            dataBase64: 'AB==',
+          ),
+          onRemove: () async => removed = true,
+        ),
+      ),
+    ));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pump();
+
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.byIcon(Icons.image_outlined), findsOneWidget);
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    expect(removed, isTrue);
+  });
 }

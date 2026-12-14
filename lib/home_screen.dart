@@ -439,12 +439,12 @@ class RunsView extends StatelessWidget {
         final String? mimeType;
         if (inspection.isRecognizedImage) {
           if (!inspection.isValid ||
-              inspection.pixelCount > remainingImagePixels) {
+              inspection.totalPixels > remainingImagePixels) {
             skippedCount++;
             continue;
           }
           mimeType = inspection.mimeType;
-          remainingImagePixels -= inspection.pixelCount;
+          remainingImagePixels -= inspection.totalPixels;
         } else {
           mimeType = HanassikStore.detectNonImageMimeType(sanitizedName, bytes);
         }
@@ -748,6 +748,7 @@ class AttachmentsSection extends StatelessWidget {
             children: [
               for (final attachment in attachments)
                 AttachmentTile(
+                  key: ValueKey('attachment_${attachment.id}'),
                   attachment: attachment,
                   onRemove: () => onRemove(attachment),
                 ),
@@ -810,7 +811,11 @@ class _AttachmentTileState extends State<AttachmentTile> {
       ui.ImageDescriptor? descriptor;
       ui.Codec? codec;
       try {
-        final bytes = attachment.bytes;
+        final bytes =
+            HanassikStore.tryDecodeAttachmentBase64(attachment.dataBase64);
+        if (bytes == null) {
+          return;
+        }
         final inspection = HanassikStore.inspectImageBytes(bytes);
         if (!inspection.isValid) {
           return;
@@ -837,6 +842,11 @@ class _AttachmentTileState extends State<AttachmentTile> {
           targetWidth: math.max(1, (width * scale).round()),
           targetHeight: math.max(1, (height * scale).round()),
         );
+        final frameCount = math.max(1, codec.frameCount);
+        if (frameCount > HanassikStore.maxImageFrames ||
+            width * height * frameCount > HanassikStore.maxImagePixels) {
+          return;
+        }
         final image = (await codec.getNextFrame()).image;
         if (!mounted ||
             generation != _generation ||
