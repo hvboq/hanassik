@@ -1,8 +1,8 @@
-bool get isCaseSensitiveFileSystem => true;
+bool get fsIsCaseSensitiveFileSystem => true;
 
-String resolveCanonicalFileSystemPath(String rawPath) => rawPath;
+String fsResolveCanonicalFileSystemPath(String rawPath) => rawPath;
 
-bool deleteFileIfWithinDirectory(
+bool fsDeleteFileIfWithinDirectory(
   String rootPath,
   String targetPath, {
   String? pruneEmptyParentWithinRoot,
@@ -10,4 +10,4 @@ bool deleteFileIfWithinDirectory(
   return false;
 }
 
-int clearDirectoryContentsWithinRoot(String rootPath) => 0;
+int fsClearDirectoryContentsWithinRoot(String rootPath) => 0;

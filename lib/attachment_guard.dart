@@ -3,8 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import 'attachment_fs_stub.dart'
-    if (dart.library.io) 'attachment_fs_io.dart' as fs;
+import 'attachment_fs_stub.dart' if (dart.library.io) 'attachment_fs_io.dart';
 
 final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:/');
 final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
@@ -94,13 +93,13 @@ bool isFilePathWithinDirectory(
   String targetPath, {
   bool allowEqual = false,
 }) {
-  final canonicalRoot = fs.resolveCanonicalFileSystemPath(rootPath);
-  final canonicalTarget = fs.resolveCanonicalFileSystemPath(targetPath);
+  final canonicalRoot = fsResolveCanonicalFileSystemPath(rootPath);
+  final canonicalTarget = fsResolveCanonicalFileSystemPath(targetPath);
   return isPathWithinDirectory(
     canonicalRoot,
     canonicalTarget,
     allowEqual: allowEqual,
-    caseSensitive: fs.isCaseSensitiveFileSystem,
+    caseSensitive: fsIsCaseSensitiveFileSystem,
   );
 }
 
@@ -111,7 +110,7 @@ bool deleteTemporaryFileWithinRoot(
   String targetPath, {
   String? pruneEmptyParentWithinRoot,
 }) {
-  return fs.deleteFileIfWithinDirectory(
+  return fsDeleteFileIfWithinDirectory(
     allowedRoot,
     targetPath,
     pruneEmptyParentWithinRoot: pruneEmptyParentWithinRoot,
@@ -121,7 +120,7 @@ bool deleteTemporaryFileWithinRoot(
 /// Recursively deletes regular files and subdirectories strictly within
 /// [rootPath], skipping symlinks and any path resolving outside [rootPath].
 int clearTemporaryDirectoryWithinRoot(String rootPath) {
-  return fs.clearDirectoryContentsWithinRoot(rootPath);
+  return fsClearDirectoryContentsWithinRoot(rootPath);
 }
 
 /// Extracts a safe display filename without path separators or control chars.

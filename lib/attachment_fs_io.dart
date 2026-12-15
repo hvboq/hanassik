@@ -2,9 +2,9 @@ import 'dart:io';
 
 import 'attachment_guard.dart';
 
-bool get isCaseSensitiveFileSystem => !Platform.isWindows;
+bool get fsIsCaseSensitiveFileSystem => !Platform.isWindows;
 
-String resolveCanonicalFileSystemPath(String rawPath) {
+String fsResolveCanonicalFileSystemPath(String rawPath) {
   return _resolveCanonicalPathWithDepth(rawPath, 0);
 }
 
@@ -82,16 +82,15 @@ String _resolveExistingEntity(
     if (parent == null) {
       return '';
     }
-    final joined = parent.endsWith('/')
-        ? '$parent$linkTarget'
-        : '$parent/$linkTarget';
+    final separator = parent.endsWith('/') ? '' : '/';
+    final joined = '$parent$separator$linkTarget';
     return _resolveCanonicalPathWithDepth(joined, depth + 1);
   } on FileSystemException {
     return '';
   }
 }
 
-bool deleteFileIfWithinDirectory(
+bool fsDeleteFileIfWithinDirectory(
   String rootPath,
   String targetPath, {
   String? pruneEmptyParentWithinRoot,
@@ -100,7 +99,7 @@ bool deleteFileIfWithinDirectory(
     return false;
   }
 
-  final canonicalRoot = resolveCanonicalFileSystemPath(rootPath);
+  final canonicalRoot = fsResolveCanonicalFileSystemPath(rootPath);
   if (canonicalRoot.isEmpty) {
     return false;
   }
@@ -117,11 +116,11 @@ bool deleteFileIfWithinDirectory(
     return false;
   }
 
-  final canonicalTarget = resolveCanonicalFileSystemPath(normalizedTarget);
+  final canonicalTarget = fsResolveCanonicalFileSystemPath(normalizedTarget);
   if (!isPathWithinDirectory(
     canonicalRoot,
     canonicalTarget,
-    caseSensitive: isCaseSensitiveFileSystem,
+    caseSensitive: fsIsCaseSensitiveFileSystem,
   )) {
     return false;
   }
@@ -138,8 +137,8 @@ bool deleteFileIfWithinDirectory(
   return true;
 }
 
-int clearDirectoryContentsWithinRoot(String rootPath) {
-  final canonicalRoot = resolveCanonicalFileSystemPath(rootPath);
+int fsClearDirectoryContentsWithinRoot(String rootPath) {
+  final canonicalRoot = fsResolveCanonicalFileSystemPath(rootPath);
   if (canonicalRoot.isEmpty) {
     return 0;
   }
@@ -167,11 +166,11 @@ int _deleteChildrenWithinRoot(String canonicalRoot, Directory currentDir) {
       continue;
     }
 
-    final canonicalEntry = resolveCanonicalFileSystemPath(entry.path);
+    final canonicalEntry = fsResolveCanonicalFileSystemPath(entry.path);
     if (!isPathWithinDirectory(
       canonicalRoot,
       canonicalEntry,
-      caseSensitive: isCaseSensitiveFileSystem,
+      caseSensitive: fsIsCaseSensitiveFileSystem,
     )) {
       continue;
     }
@@ -198,7 +197,7 @@ int _deleteChildrenWithinRoot(String canonicalRoot, Directory currentDir) {
 }
 
 void _pruneEmptyParent(String canonicalTarget, String pruneRootPath) {
-  final canonicalPruneRoot = resolveCanonicalFileSystemPath(pruneRootPath);
+  final canonicalPruneRoot = fsResolveCanonicalFileSystemPath(pruneRootPath);
   if (canonicalPruneRoot.isEmpty) {
     return;
   }
@@ -208,11 +207,11 @@ void _pruneEmptyParent(String canonicalTarget, String pruneRootPath) {
     return;
   }
 
-  final canonicalParent = resolveCanonicalFileSystemPath(parentPath);
+  final canonicalParent = fsResolveCanonicalFileSystemPath(parentPath);
   if (!isPathWithinDirectory(
     canonicalPruneRoot,
     canonicalParent,
-    caseSensitive: isCaseSensitiveFileSystem,
+    caseSensitive: fsIsCaseSensitiveFileSystem,
   )) {
     return;
   }
