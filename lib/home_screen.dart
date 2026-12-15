@@ -224,20 +224,7 @@ class RunsView extends StatelessWidget {
                 child: Icon(Icons.delete,
                     color: Theme.of(context).colorScheme.onError),
               ),
-              confirmDismiss: (_) => _confirmDelete(
-                context,
-                title: '진행 업무 삭제',
-                message: '"${run.title}" 진행 기록을 삭제할까요?',
-              ),
-              onDismissed: (_) async {
-                try {
-                  await store.deleteRun(run.id);
-                } on Object {
-                  if (context.mounted) {
-                    _showError(context, '진행 업무를 삭제하지 못했습니다.');
-                  }
-                }
-              },
+              confirmDismiss: (_) => _confirmAndDeleteRun(context, run),
               child: RunCard(
                 run: run,
                 onToggle: (index, value) =>
@@ -283,20 +270,7 @@ class RunsView extends StatelessWidget {
                   child: Icon(Icons.delete,
                       color: Theme.of(context).colorScheme.onError),
                 ),
-                confirmDismiss: (_) => _confirmDelete(
-                  context,
-                  title: '진행 업무 삭제',
-                  message: '"${run.title}" 진행 기록을 삭제할까요?',
-                ),
-                onDismissed: (_) async {
-                  try {
-                    await store.deleteRun(run.id);
-                  } on Object {
-                    if (context.mounted) {
-                      _showError(context, '진행 업무를 삭제하지 못했습니다.');
-                    }
-                  }
-                },
+                confirmDismiss: (_) => _confirmAndDeleteRun(context, run),
                 child: RunCard(
                   run: run,
                   onToggle: (index, value) =>
@@ -310,6 +284,27 @@ class RunsView extends StatelessWidget {
         ],
       ],
     );
+  }
+
+  Future<bool> _confirmAndDeleteRun(BuildContext context, WorkRun run) async {
+    final confirmed = await _confirmDelete(
+      context,
+      title: '진행 업무 삭제',
+      message: '"${run.title}" 진행 기록을 삭제할까요?',
+    );
+    if (!confirmed) {
+      return false;
+    }
+
+    try {
+      await store.deleteRun(run.id);
+      return true;
+    } on Object {
+      if (context.mounted) {
+        _showError(context, '진행 업무를 삭제하지 못했습니다.');
+      }
+      return false;
+    }
   }
 
   Future<void> _editRunDetails(BuildContext context, WorkRun run) async {
@@ -999,20 +994,7 @@ class TemplatesView extends StatelessWidget {
               child: Icon(Icons.delete,
                   color: Theme.of(context).colorScheme.onError),
             ),
-            confirmDismiss: (_) => _confirmDelete(
-              context,
-              title: '템플릿 삭제',
-              message: '"${template.title}" 템플릿을 삭제할까요?',
-            ),
-            onDismissed: (_) async {
-              try {
-                await store.deleteTemplate(template.id);
-              } on Object {
-                if (context.mounted) {
-                  _showError(context, '템플릿을 삭제하지 못했습니다.');
-                }
-              }
-            },
+            confirmDismiss: (_) => _confirmAndDeleteTemplate(context, template),
             child: Card(
               margin: EdgeInsets.zero,
               child: Padding(
@@ -1061,6 +1043,30 @@ class TemplatesView extends StatelessWidget {
         );
       },
     );
+  }
+
+  Future<bool> _confirmAndDeleteTemplate(
+    BuildContext context,
+    WorkTemplate template,
+  ) async {
+    final confirmed = await _confirmDelete(
+      context,
+      title: '템플릿 삭제',
+      message: '"${template.title}" 템플릿을 삭제할까요?',
+    );
+    if (!confirmed) {
+      return false;
+    }
+
+    try {
+      await store.deleteTemplate(template.id);
+      return true;
+    } on Object {
+      if (context.mounted) {
+        _showError(context, '템플릿을 삭제하지 못했습니다.');
+      }
+      return false;
+    }
   }
 
   Future<void> _startRun(BuildContext context, WorkTemplate template) async {
@@ -1119,10 +1125,11 @@ class StartRunSheet extends StatelessWidget {
       savingLabel: '시작 중...',
       actionIcon: Icons.play_arrow,
       errorMessage: '진행 업무를 시작하지 못했습니다.',
-      onSave: (title, note) async {
-        await store.startRun(template, title: title, note: note);
-        return true;
-      },
+      onSave: (title, note) => store.startRun(
+        template,
+        title: title,
+        note: note,
+      ),
     );
   }
 }
@@ -1326,8 +1333,10 @@ class AddTemplateSheet extends StatefulWidget {
 
 class _AddTemplateSheetState extends State<AddTemplateSheet> {
   final _formKey = GlobalKey<FormState>();
+  final ScrollController _scrollController = ScrollController();
   late final TextEditingController _titleController;
   late final List<TextEditingController> _stepControllers;
+  final List<TextEditingController> _pendingDisposeControllers = [];
   bool _isSaving = false;
   String? _stepsError;
 
@@ -1354,10 +1363,15 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
 
   @override
   void dispose() {
+    _scrollController.dispose();
     _titleController.dispose();
     for (final controller in _stepControllers) {
       controller.dispose();
     }
+    for (final controller in _pendingDisposeControllers) {
+      controller.dispose();
+    }
+    _pendingDisposeControllers.clear();
     super.dispose();
   }
 
@@ -1374,6 +1388,7 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
         child: Form(
           key: _formKey,
           child: ReorderableListView(
+            scrollController: _scrollController,
             buildDefaultDragHandles: false,
             onReorderItem: (oldIndex, newIndex) {
               setState(() {
@@ -1496,7 +1511,30 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
   }
 
   Future<void> _save() async {
-    if (!_formKey.currentState!.validate()) {
+    final formValid = _formKey.currentState!.validate();
+    final title = _titleController.text.trim();
+    final isTitleInvalid =
+        title.isEmpty || title.length > HanassikStore.maxTitleLength;
+    final hasOverlongStep = _stepControllers.any(
+      (controller) =>
+          controller.text.trim().length > HanassikStore.maxStepLength,
+    );
+
+    if (!formValid || isTitleInvalid || hasOverlongStep) {
+      if (isTitleInvalid &&
+          _scrollController.hasClients &&
+          _scrollController.offset > 0) {
+        _scrollController.jumpTo(0);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _formKey.currentState?.validate();
+          }
+        });
+      } else if (formValid && hasOverlongStep) {
+        setState(() {
+          _stepsError = '체크 항목은 ${HanassikStore.maxStepLength}자까지 입력할 수 있습니다.';
+        });
+      }
       return;
     }
 
@@ -1517,17 +1555,17 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
     });
 
     try {
-      if (_isEditing) {
-        final saved = await widget.store.updateTemplate(
-          widget.template!.id,
-          _titleController.text.trim(),
-          steps,
+      final saved = _isEditing
+          ? await widget.store.updateTemplate(
+              widget.template!.id,
+              title,
+              steps,
+            )
+          : await widget.store.addTemplate(title, steps);
+      if (!saved) {
+        throw StateError(
+          _isEditing ? '템플릿 수정에 실패했습니다.' : '템플릿 저장에 실패했습니다.',
         );
-        if (!saved) {
-          throw StateError('템플릿 수정에 실패했습니다.');
-        }
-      } else {
-        await widget.store.addTemplate(_titleController.text.trim(), steps);
       }
 
       if (mounted) {
@@ -1576,7 +1614,12 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
       _stepControllers.removeAt(index);
       _stepsError = null;
     });
-    controller.dispose();
+    _pendingDisposeControllers.add(controller);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_pendingDisposeControllers.remove(controller)) {
+        controller.dispose();
+      }
+    });
   }
 
   void _clearStepsErrorIfNeeded() {

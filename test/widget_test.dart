@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,8 +9,54 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanassik/attachment_guard.dart';
 import 'package:hanassik/hanassik_store.dart';
+import 'package:hanassik/home_screen.dart';
 import 'package:hanassik/main.dart';
+import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _ControlledSharedPreferences extends Fake implements SharedPreferences {
+  final Map<String, Object> _data = {};
+  bool failWrites = false;
+  Completer<bool>? writeCompleter;
+
+  @override
+  bool containsKey(String key) => _data.containsKey(key);
+
+  @override
+  Object? get(String key) => _data[key];
+
+  @override
+  bool? getBool(String key) => _data[key] as bool?;
+
+  @override
+  String? getString(String key) => _data[key] as String?;
+
+  @override
+  Future<bool> setBool(String key, bool value) async {
+    if (failWrites) {
+      return false;
+    }
+    _data[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (writeCompleter != null) {
+      final result = await writeCompleter!.future;
+      if (!result) {
+        return false;
+      }
+      _data[key] = value;
+      return true;
+    }
+    if (failWrites) {
+      return false;
+    }
+    _data[key] = value;
+    return true;
+  }
+}
 
 const _oneByOnePngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
@@ -705,5 +752,200 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('저장된 템플릿이 없습니다'), findsOneWidget);
+  });
+
+  testWidgets(
+      'reopening app with a note-free run does not show recovery banner',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+
+    await tester.pumpWidget(HanassikApp(key: UniqueKey()));
+    await tester.pumpAndSettle();
+
+    expect(find.text('신규 고객 온보딩'), findsOneWidget);
+    expect(find.text('일부 저장 데이터가 손상되어 사용할 수 있는 항목만 복구했습니다.'), findsNothing);
+  });
+
+  testWidgets(
+      'keeps template and run cards intact when swipe deletion fails or is delayed',
+      (tester) async {
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.addTemplate('삭제 테스트 템플릿', ['단계 1']);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '삭제 테스트 업무', steps: ['단계 1']),
+    );
+    prefs.failWrites = true;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final runDismissible = find.ancestor(
+      of: find.text('삭제 테스트 업무'),
+      matching: find.byType(Dismissible),
+    );
+    await tester.drag(runDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('진행 업무를 삭제하지 못했습니다.'), findsOneWidget);
+    expect(find.text('삭제 테스트 업무'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    final templateDismissible = find.ancestor(
+      of: find.text('삭제 테스트 템플릿'),
+      matching: find.byType(Dismissible),
+    );
+    await tester.drag(templateDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('템플릿을 삭제하지 못했습니다.'), findsOneWidget);
+    expect(find.text('삭제 테스트 템플릿'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(Tab, '진행 업무'));
+    await tester.pumpAndSettle();
+
+    prefs.failWrites = false;
+    final pendingWrite = Completer<bool>();
+    prefs.writeCompleter = pendingWrite;
+
+    await tester.drag(runDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+
+    pendingWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('삭제 테스트 업무'), findsNothing);
+  });
+
+  testWidgets(
+      'removing a focused step field during IME input does not dispose controller early',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(TextFormField, '체크 항목 2'));
+    await tester.pump();
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '가',
+        selection: TextSelection.collapsed(offset: 1),
+        composing: TextRange(start: 0, end: 1),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('항목 삭제').at(1));
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.widgetWithText(TextFormField, '체크 항목 2'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('항목 삭제').at(1));
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: 'abc',
+        selection: TextSelection.collapsed(offset: 3),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.widgetWithText(TextFormField, '체크 항목 2'), findsNothing);
+  });
+
+  testWidgets(
+      'validates off-screen template title instead of silently discarding steps',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    final listFinder = find.byType(ReorderableListView);
+    for (var i = 0; i < 12; i++) {
+      await tester.drag(listFinder, const Offset(0, -300));
+      await tester.pump();
+      await tester.tap(find.text('항목 추가'));
+      await tester.pump();
+    }
+
+    await tester.drag(listFinder, const Offset(0, -500));
+    await tester.pump();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 15'),
+      '마지막 단계',
+    );
+    await tester.drag(listFinder, const Offset(0, -500));
+    await tester.pump();
+
+    expect(find.widgetWithText(TextFormField, '템플릿 이름'), findsNothing);
+
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('업무 템플릿 만들기'), findsOneWidget);
+    expect(find.text('템플릿 이름을 입력하세요.'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '긴 체크리스트',
+    );
+    for (var i = 0; i < 4; i++) {
+      await tester.drag(listFinder, const Offset(0, -500));
+      await tester.pump();
+    }
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('긴 체크리스트'), findsOneWidget);
+    expect(find.text('1. 마지막 단계'), findsOneWidget);
   });
 }

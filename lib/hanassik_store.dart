@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -34,6 +35,19 @@ class HanassikStore extends ChangeNotifier {
   final List<WorkTemplate> templates = [];
   final List<WorkRun> runs = [];
   bool recoveredFromStorage = false;
+  Future<void> _mutationQueue = Future<void>.value();
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _mutationQueue = _mutationQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    return completer.future;
+  }
 
   int get totalAttachmentEncodedBytes => runs.fold<int>(
         0,
@@ -54,12 +68,14 @@ class HanassikStore extends ChangeNotifier {
   static Future<HanassikStore> load() async {
     final preferences = await SharedPreferences.getInstance();
     final store = HanassikStore(preferences);
-    final hasSeededDefaults =
-        preferences.getBool(_hasSeededDefaultsKey) ?? false;
+    final rawHasSeeded = preferences.get(_hasSeededDefaultsKey);
+    final hasSeededDefaults = rawHasSeeded is bool ? rawHasSeeded : false;
+    final recoveredHasSeeded = rawHasSeeded != null && rawHasSeeded is! bool;
     final hasStoredTemplates = preferences.containsKey(_templatesKey);
     final recoveredTemplates = store._loadTemplates();
     final recoveredRuns = store._loadRuns();
-    store.recoveredFromStorage = recoveredTemplates || recoveredRuns;
+    store.recoveredFromStorage =
+        recoveredTemplates || recoveredRuns || recoveredHasSeeded;
 
     if (!hasSeededDefaults && !hasStoredTemplates) {
       store.templates.add(
@@ -91,268 +107,295 @@ class HanassikStore extends ChangeNotifier {
     return store;
   }
 
-  Future<void> addTemplate(String title, List<String> steps) async {
-    final template = _buildTemplate(title: title, steps: steps);
-    if (template == null) {
-      return;
-    }
+  Future<bool> addTemplate(String title, List<String> steps) {
+    return _runSerialized(() async {
+      final template = _buildTemplate(title: title, steps: steps);
+      if (template == null) {
+        return false;
+      }
 
-    final nextTemplates = [
-      template,
-      ...templates,
-    ].take(maxSavedTemplates).toList();
+      final nextTemplates = [
+        template,
+        ...templates,
+      ].take(maxSavedTemplates).toList();
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
+      await _saveTemplates(nextTemplates);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> deleteTemplate(String id) async {
-    final nextTemplates =
-        templates.where((template) => template.id != id).toList();
-    if (nextTemplates.length == templates.length) {
-      return;
-    }
+  Future<void> deleteTemplate(String id) {
+    return _runSerialized(() async {
+      final nextTemplates =
+          templates.where((template) => template.id != id).toList();
+      if (nextTemplates.length == templates.length) {
+        return;
+      }
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
+      await _saveTemplates(nextTemplates);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+    });
   }
 
   Future<bool> updateTemplate(
     String id,
     String title,
     List<String> steps,
-  ) async {
-    final templateIndex = templates.indexWhere((template) => template.id == id);
-    if (templateIndex == -1) {
-      return false;
-    }
+  ) {
+    return _runSerialized(() async {
+      final templateIndex =
+          templates.indexWhere((template) => template.id == id);
+      if (templateIndex == -1) {
+        return false;
+      }
 
-    final template = _buildTemplate(title: title, steps: steps, id: id);
-    if (template == null) {
-      return false;
-    }
+      final template = _buildTemplate(title: title, steps: steps, id: id);
+      if (template == null) {
+        return false;
+      }
 
-    final nextTemplates = List<WorkTemplate>.from(templates);
-    nextTemplates[templateIndex] = template;
+      final nextTemplates = List<WorkTemplate>.from(templates);
+      nextTemplates[templateIndex] = template;
 
-    await _saveTemplates(nextTemplates);
-    templates
-      ..clear()
-      ..addAll(nextTemplates);
-    notifyListeners();
-    return true;
+      await _saveTemplates(nextTemplates);
+      templates
+        ..clear()
+        ..addAll(nextTemplates);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> startRun(
+  Future<bool> startRun(
     WorkTemplate template, {
     String? title,
     String note = '',
-  }) async {
-    final normalizedTemplate = _buildTemplate(
-      title: template.title,
-      steps: template.steps,
-      id: template.id,
-    );
-    if (normalizedTemplate == null) {
-      return;
-    }
+  }) {
+    return _runSerialized(() async {
+      final normalizedTemplate = _buildTemplate(
+        title: template.title,
+        steps: template.steps,
+        id: template.id,
+      );
+      if (normalizedTemplate == null) {
+        return false;
+      }
 
-    final normalizedTitle = _normalizeOptionalText(title, maxTitleLength) ??
-        normalizedTemplate.title;
-    final normalizedNote = _normalizeOptionalText(note, maxRunNoteLength) ?? '';
+      final normalizedTitle = _normalizeOptionalText(title, maxTitleLength) ??
+          normalizedTemplate.title;
+      final normalizedNote =
+          _normalizeOptionalText(note, maxRunNoteLength) ?? '';
 
-    final nextRuns = [
-      WorkRun(
-        id: _newId(),
-        title: normalizedTitle,
-        templateTitle: normalizedTemplate.title,
-        note: normalizedNote,
-        steps: List<String>.from(normalizedTemplate.steps),
-        checked: List<bool>.filled(normalizedTemplate.steps.length, false),
-        startedAt: DateTime.now(),
-      ),
-      ...runs,
-    ].take(maxSavedRuns).toList();
+      final nextRuns = [
+        WorkRun(
+          id: _newId(),
+          title: normalizedTitle,
+          templateTitle: normalizedTemplate.title,
+          note: normalizedNote,
+          steps: List<String>.from(normalizedTemplate.steps),
+          checked: List<bool>.filled(normalizedTemplate.steps.length, false),
+          startedAt: DateTime.now(),
+        ),
+        ...runs,
+      ].take(maxSavedRuns).toList();
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
   Future<bool> updateRunDetails(
     String runId, {
     required String title,
     required String note,
-  }) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || runs[runIndex].isDone) {
-      return false;
-    }
+  }) {
+    return _runSerialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 || runs[runIndex].isDone) {
+        return false;
+      }
 
-    final normalizedTitle = _normalizeRequiredText(title, maxTitleLength);
-    if (normalizedTitle == null) {
-      return false;
-    }
-    final normalizedNote = _normalizeOptionalText(note, maxRunNoteLength) ?? '';
+      final normalizedTitle = _normalizeRequiredText(title, maxTitleLength);
+      if (normalizedTitle == null) {
+        return false;
+      }
+      final normalizedNote =
+          _normalizeOptionalText(note, maxRunNoteLength) ?? '';
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = runs[runIndex].copyWith(
-      title: normalizedTitle.value,
-      note: normalizedNote,
-    );
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = runs[runIndex].copyWith(
+        title: normalizedTitle.value,
+        note: normalizedNote,
+      );
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> toggleStep(String runId, int index, bool value) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || index < 0 || index >= runs[runIndex].checked.length) {
-      return;
-    }
+  Future<void> toggleStep(String runId, int index, bool value) {
+    return _runSerialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 ||
+          index < 0 ||
+          index >= runs[runIndex].checked.length) {
+        return;
+      }
 
-    final checked = List<bool>.from(runs[runIndex].checked);
-    checked[index] = value;
+      final checked = List<bool>.from(runs[runIndex].checked);
+      checked[index] = value;
 
-    final wasDone = runs[runIndex].isDone;
-    final updatedRun = runs[runIndex].copyWith(checked: checked);
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = updatedRun.isDone
-        ? updatedRun.copyWith(
-            endedAt: wasDone ? runs[runIndex].endedAt : DateTime.now(),
-          )
-        : updatedRun.copyWith(clearEndedAt: true);
+      final wasDone = runs[runIndex].isDone;
+      final updatedRun = runs[runIndex].copyWith(checked: checked);
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = updatedRun.isDone
+          ? updatedRun.copyWith(
+              endedAt: wasDone ? runs[runIndex].endedAt : DateTime.now(),
+            )
+          : updatedRun.copyWith(clearEndedAt: true);
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+    });
   }
 
   Future<bool> addAttachments(
     String runId,
     List<WorkAttachment> attachments,
-  ) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1 || attachments.isEmpty) {
-      return false;
-    }
-
-    final run = runs[runIndex];
-    final remainingSlots = maxAttachmentsPerRun - run.attachments.length;
-    if (remainingSlots <= 0) {
-      return false;
-    }
-
-    final normalizedAttachments = <WorkAttachment>[];
-    final seenIds = {
-      for (final attachment in run.attachments) attachment.id,
-    };
-    for (final attachment in attachments) {
-      if (normalizedAttachments.length == remainingSlots) {
-        break;
+  ) {
+    return _runSerialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1 || attachments.isEmpty) {
+        return false;
       }
 
-      final normalized = _normalizeAttachment(attachment, seenIds);
-      if (normalized == null) {
-        continue;
+      final run = runs[runIndex];
+      final remainingSlots = maxAttachmentsPerRun - run.attachments.length;
+      if (remainingSlots <= 0) {
+        return false;
       }
-      normalizedAttachments.add(normalized.value);
-    }
 
-    if (normalizedAttachments.isEmpty) {
-      return false;
-    }
+      final normalizedAttachments = <WorkAttachment>[];
+      final seenIds = {
+        for (final attachment in run.attachments) attachment.id,
+      };
+      for (final attachment in attachments) {
+        if (normalizedAttachments.length == remainingSlots) {
+          break;
+        }
 
-    final existingBytes = totalAttachmentEncodedBytes;
-    final newBytes = normalizedAttachments.fold<int>(
-      0,
-      (total, attachment) => total + attachment.dataBase64.length,
-    );
-    if (existingBytes + newBytes > maxTotalAttachmentEncodedBytes) {
-      return false;
-    }
+        final normalized = _normalizeAttachment(attachment, seenIds);
+        if (normalized == null) {
+          continue;
+        }
+        normalizedAttachments.add(normalized.value);
+      }
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = run.copyWith(
-      attachments: [
-        ...run.attachments,
-        ...normalizedAttachments,
-      ],
-    );
+      if (normalizedAttachments.isEmpty) {
+        return false;
+      }
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      final existingBytes = totalAttachmentEncodedBytes;
+      final newBytes = normalizedAttachments.fold<int>(
+        0,
+        (total, attachment) => total + attachment.dataBase64.length,
+      );
+      if (existingBytes + newBytes > maxTotalAttachmentEncodedBytes) {
+        return false;
+      }
+
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = run.copyWith(
+        attachments: [
+          ...run.attachments,
+          ...normalizedAttachments,
+        ],
+      );
+
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<bool> removeAttachment(String runId, String attachmentId) async {
-    final runIndex = runs.indexWhere((run) => run.id == runId);
-    if (runIndex == -1) {
-      return false;
-    }
+  Future<bool> removeAttachment(String runId, String attachmentId) {
+    return _runSerialized(() async {
+      final runIndex = runs.indexWhere((run) => run.id == runId);
+      if (runIndex == -1) {
+        return false;
+      }
 
-    final run = runs[runIndex];
-    final nextAttachments = run.attachments
-        .where((attachment) => attachment.id != attachmentId)
-        .toList();
-    if (nextAttachments.length == run.attachments.length) {
-      return false;
-    }
+      final run = runs[runIndex];
+      final nextAttachments = run.attachments
+          .where((attachment) => attachment.id != attachmentId)
+          .toList();
+      if (nextAttachments.length == run.attachments.length) {
+        return false;
+      }
 
-    final nextRuns = List<WorkRun>.from(runs);
-    nextRuns[runIndex] = run.copyWith(attachments: nextAttachments);
+      final nextRuns = List<WorkRun>.from(runs);
+      nextRuns[runIndex] = run.copyWith(attachments: nextAttachments);
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return true;
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return true;
+    });
   }
 
-  Future<void> deleteRun(String id) async {
-    final nextRuns = runs.where((run) => run.id != id).toList();
-    if (nextRuns.length == runs.length) {
-      return;
-    }
+  Future<void> deleteRun(String id) {
+    return _runSerialized(() async {
+      final nextRuns = runs.where((run) => run.id != id).toList();
+      if (nextRuns.length == runs.length) {
+        return;
+      }
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+    });
   }
 
-  Future<int> deleteCompletedRuns() async {
-    final nextRuns = runs.where((run) => !run.isDone).toList();
-    final deletedCount = runs.length - nextRuns.length;
-    if (deletedCount == 0) {
-      return 0;
-    }
+  Future<int> deleteCompletedRuns() {
+    return _runSerialized(() async {
+      final nextRuns = runs.where((run) => !run.isDone).toList();
+      final deletedCount = runs.length - nextRuns.length;
+      if (deletedCount == 0) {
+        return 0;
+      }
 
-    await _saveRuns(nextRuns);
-    runs
-      ..clear()
-      ..addAll(nextRuns);
-    notifyListeners();
-    return deletedCount;
+      await _saveRuns(nextRuns);
+      runs
+        ..clear()
+        ..addAll(nextRuns);
+      notifyListeners();
+      return deletedCount;
+    });
   }
 
   void dismissRecoveryNotice() {
@@ -365,9 +408,13 @@ class HanassikStore extends ChangeNotifier {
   }
 
   bool _loadTemplates() {
-    final raw = _preferences.getString(_templatesKey);
+    final raw = _preferences.get(_templatesKey);
     if (raw == null) {
       return false;
+    }
+    if (raw is! String) {
+      templates.clear();
+      return true;
     }
 
     final decoded = _decodeList(raw);
@@ -400,9 +447,13 @@ class HanassikStore extends ChangeNotifier {
   }
 
   bool _loadRuns() {
-    final raw = _preferences.getString(_runsKey);
+    final raw = _preferences.get(_runsKey);
     if (raw == null) {
       return false;
+    }
+    if (raw is! String) {
+      runs.clear();
+      return true;
     }
 
     final decoded = _decodeList(raw);
@@ -527,15 +578,22 @@ class HanassikStore extends ChangeNotifier {
 
     final rawTitle = json.containsKey('title') ? json['title'] : null;
     final title = _normalizeOptionalText(rawTitle, maxTitleLength);
-    recovered = recovered || rawTitle is String && rawTitle.trim() != title;
-    if (rawTitle != null && rawTitle is! String) {
+    if (rawTitle is String) {
+      if (title == null || rawTitle != title) {
+        recovered = true;
+      }
+    } else if (rawTitle != null) {
       recovered = true;
     }
 
     final rawNote = json.containsKey('note') ? json['note'] : null;
-    final note = _normalizeOptionalText(rawNote, maxRunNoteLength);
-    recovered = recovered || rawNote is String && rawNote.trim() != note;
-    if (rawNote != null && rawNote is! String) {
+    final normalizedNote =
+        _normalizeOptionalText(rawNote, maxRunNoteLength) ?? '';
+    if (rawNote is String) {
+      if (rawNote != normalizedNote) {
+        recovered = true;
+      }
+    } else if (rawNote != null) {
       recovered = true;
     }
 
@@ -585,6 +643,12 @@ class HanassikStore extends ChangeNotifier {
     recovered = recovered || startedAt.recovered;
     final endedAt = _normalizeEndedAt(json['endedAt']);
     recovered = recovered || endedAt.recovered;
+    final isDone = steps.isNotEmpty && checked.every((value) => value);
+    var normalizedEndedAt = endedAt.value;
+    if (!isDone && normalizedEndedAt != null) {
+      normalizedEndedAt = null;
+      recovered = true;
+    }
     final attachments = _normalizeAttachments(
       json['attachments'],
       remainingEncodedBytes,
@@ -596,12 +660,12 @@ class HanassikStore extends ChangeNotifier {
         id: id.value,
         title: title ?? templateTitle.value,
         templateTitle: templateTitle.value,
-        note: note ?? '',
+        note: normalizedNote,
         steps: steps,
         checked: checked,
         attachments: attachments.values,
         startedAt: startedAt.value,
-        endedAt: endedAt.value,
+        endedAt: normalizedEndedAt,
       ),
       recovered,
     );
@@ -759,15 +823,20 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final mimeType = attachment.mimeType?.trim();
-    recovered = recovered || mimeType != attachment.mimeType;
+    final trimmedMimeType = attachment.mimeType?.trim();
+    final normalizedMimeType =
+        trimmedMimeType == null || trimmedMimeType.isEmpty
+            ? null
+            : trimmedMimeType;
+    recovered = recovered || normalizedMimeType != attachment.mimeType;
 
     return _StorageItem(
       attachment.copyWith(
         id: id.value,
         name: sanitizedName,
         dataBase64: dataBase64,
-        mimeType: mimeType == null || mimeType.isEmpty ? null : mimeType,
+        mimeType: normalizedMimeType,
+        clearMimeType: normalizedMimeType == null,
       ),
       recovered,
     );
@@ -811,8 +880,10 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final limited =
-        trimmed.length > maxLength ? trimmed.substring(0, maxLength) : trimmed;
+    final limited = _truncateUtf16Safe(trimmed, maxLength).trimRight();
+    if (limited.isEmpty) {
+      return null;
+    }
     return _StorageItem(limited, raw != limited);
   }
 
@@ -826,9 +897,22 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    return trimmed.length > maxLength
-        ? trimmed.substring(0, maxLength)
-        : trimmed;
+    final limited = _truncateUtf16Safe(trimmed, maxLength).trimRight();
+    return limited.isEmpty ? null : limited;
+  }
+
+  static String _truncateUtf16Safe(String value, int maxLength) {
+    if (value.length <= maxLength) {
+      return value;
+    }
+    var end = maxLength;
+    if (end > 0) {
+      final lastUnit = value.codeUnitAt(end - 1);
+      if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+        end--;
+      }
+    }
+    return value.substring(0, end);
   }
 
   static _StorageItem<DateTime> _normalizeStartedAt(Object? raw) {
