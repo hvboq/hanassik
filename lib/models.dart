@@ -41,10 +41,11 @@ class WorkAttachment {
   final String name;
   final String dataBase64;
   final String? mimeType;
+  Uint8List? _cachedBytes;
 
   bool get isImage => mimeType?.startsWith('image/') ?? false;
 
-  Uint8List get bytes => base64Decode(dataBase64);
+  Uint8List get bytes => _cachedBytes ??= base64Decode(dataBase64);
 
   int get byteLength => bytes.lengthInBytes;
 

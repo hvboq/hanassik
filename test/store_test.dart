@@ -434,6 +434,75 @@ void main() {
     expect(store.runs.single.attachments, isEmpty);
   });
 
+  test('load enforces total attachment encoded byte limit across runs',
+      () async {
+    final chunkBase64 = base64Encode(
+      List<int>.filled(HanassikStore.maxAttachmentBytes, 1),
+    );
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        for (var runIndex = 0; runIndex < 3; runIndex++)
+          {
+            'id': 'run-$runIndex',
+            'templateTitle': '대용량 복구 $runIndex',
+            'steps': ['확인'],
+            'checked': [false],
+            'startedAt': '2026-06-24T00:00:00.000Z',
+            'attachments': [
+              for (var fileIndex = 0;
+                  fileIndex < HanassikStore.maxAttachmentsPerRun;
+                  fileIndex++)
+                {
+                  'id': 'att-$runIndex-$fileIndex',
+                  'name': 'file-$runIndex-$fileIndex.bin',
+                  'dataBase64': chunkBase64,
+                },
+            ],
+          },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(
+      store.totalAttachmentEncodedBytes,
+      lessThanOrEqualTo(HanassikStore.maxTotalAttachmentEncodedBytes),
+    );
+    final totalCount = store.runs.fold<int>(
+      0,
+      (sum, run) => sum + run.attachments.length,
+    );
+    expect(totalCount, 9);
+  });
+
+  test('addAttachments sanitizes path traversal attachment names', () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 'attached', title: '이름 정리', steps: ['확인']),
+    );
+
+    final saved = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'trav',
+        name: '../../file_picker_evil/report.pdf',
+        dataBase64: base64Encode([1, 2, 3]),
+        mimeType: 'application/pdf',
+      ),
+      WorkAttachment(
+        id: 'dots',
+        name: '..',
+        dataBase64: base64Encode([4, 5, 6]),
+      ),
+    ]);
+
+    expect(saved, isTrue);
+    expect(store.runs.single.attachments, hasLength(1));
+    expect(store.runs.single.attachments.single.name, 'report.pdf');
+  });
+
   test('WorkRun exposes remaining count and next unchecked step', () {
     final run = WorkRun(
       id: 'run',
