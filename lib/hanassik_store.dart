@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'attachment_guard.dart';
 import 'models.dart';
 
 class HanassikStore extends ChangeNotifier {
@@ -23,12 +24,32 @@ class HanassikStore extends ChangeNotifier {
   static const maxSavedTemplates = 100;
   static const maxSavedRuns = 100;
 
+  static int encodedBase64Length(int byteLength) => 4 * ((byteLength + 2) ~/ 3);
+
+  static String createAttachmentId() => _newId();
+
   HanassikStore(this._preferences);
 
   final SharedPreferences _preferences;
   final List<WorkTemplate> templates = [];
   final List<WorkRun> runs = [];
   bool recoveredFromStorage = false;
+
+  int get totalAttachmentEncodedBytes => runs.fold<int>(
+        0,
+        (total, run) =>
+            total +
+            run.attachments.fold<int>(
+              0,
+              (sum, attachment) => sum + attachment.dataBase64.length,
+            ),
+      );
+
+  int get remainingAttachmentEncodedBytes {
+    final remaining =
+        maxTotalAttachmentEncodedBytes - totalAttachmentEncodedBytes;
+    return remaining > 0 ? remaining : 0;
+  }
 
   static Future<HanassikStore> load() async {
     final preferences = await SharedPreferences.getInstance();
@@ -256,15 +277,7 @@ class HanassikStore extends ChangeNotifier {
       return false;
     }
 
-    final existingBytes = runs.fold<int>(
-      0,
-      (total, run) =>
-          total +
-          run.attachments.fold<int>(
-            0,
-            (sum, attachment) => sum + attachment.dataBase64.length,
-          ),
-    );
+    final existingBytes = totalAttachmentEncodedBytes;
     final newBytes = normalizedAttachments.fold<int>(
       0,
       (total, attachment) => total + attachment.dataBase64.length,
@@ -399,15 +412,19 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var recovered = false;
+    var remainingEncodedBytes = maxTotalAttachmentEncodedBytes;
     final loadedRuns = <WorkRun>[];
     final seenIds = <String>{};
     for (final item in decoded) {
-      final run = _runFromStorage(item, seenIds);
+      final run = _runFromStorage(item, seenIds, remainingEncodedBytes);
       if (run == null) {
         recovered = true;
         continue;
       }
       recovered = recovered || run.recovered;
+      for (final attachment in run.value.attachments) {
+        remainingEncodedBytes -= attachment.dataBase64.length;
+      }
       loadedRuns.add(run.value);
     }
     if (loadedRuns.length > maxSavedRuns) {
@@ -482,6 +499,7 @@ class HanassikStore extends ChangeNotifier {
   static _StorageItem<WorkRun>? _runFromStorage(
     Object? item,
     Set<String> seenIds,
+    int remainingEncodedBytes,
   ) {
     final json = _asStringKeyedMap(item);
     if (json == null) {
@@ -567,7 +585,10 @@ class HanassikStore extends ChangeNotifier {
     recovered = recovered || startedAt.recovered;
     final endedAt = _normalizeEndedAt(json['endedAt']);
     recovered = recovered || endedAt.recovered;
-    final attachments = _normalizeAttachments(json['attachments']);
+    final attachments = _normalizeAttachments(
+      json['attachments'],
+      remainingEncodedBytes,
+    );
     recovered = recovered || attachments.recovered;
 
     return _StorageItem(
@@ -655,7 +676,10 @@ class HanassikStore extends ChangeNotifier {
     return _StorageList(steps, recovered);
   }
 
-  static _StorageList<WorkAttachment> _normalizeAttachments(Object? raw) {
+  static _StorageList<WorkAttachment> _normalizeAttachments(
+    Object? raw,
+    int remainingEncodedBytes,
+  ) {
     if (raw == null) {
       return const _StorageList(<WorkAttachment>[], false);
     }
@@ -664,6 +688,7 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var recovered = false;
+    var remainingBudget = remainingEncodedBytes;
     final attachments = <WorkAttachment>[];
     final seenIds = <String>{};
     for (final item in raw) {
@@ -687,6 +712,12 @@ class HanassikStore extends ChangeNotifier {
         continue;
       }
 
+      if (attachment.value.dataBase64.length > remainingBudget) {
+        recovered = true;
+        continue;
+      }
+
+      remainingBudget -= attachment.value.dataBase64.length;
       attachments.add(attachment.value);
       recovered = recovered || attachment.recovered;
     }
@@ -703,18 +734,18 @@ class HanassikStore extends ChangeNotifier {
     final id = _normalizeId(attachment.id, seenIds);
     recovered = recovered || id.recovered;
 
-    final name = _normalizeRequiredText(
+    final sanitizedName = sanitizeAttachmentFileName(
       attachment.name,
-      maxAttachmentNameLength,
+      maxLength: maxAttachmentNameLength,
     );
-    if (name == null) {
+    if (sanitizedName == null) {
       return null;
     }
-    recovered = recovered || name.recovered;
+    recovered = recovered || sanitizedName != attachment.name;
 
     final dataBase64 = attachment.dataBase64.trim();
     if (dataBase64.isEmpty ||
-        dataBase64.length > 4 * ((maxAttachmentBytes + 2) ~/ 3)) {
+        dataBase64.length > encodedBase64Length(maxAttachmentBytes)) {
       return null;
     }
     recovered = recovered || dataBase64 != attachment.dataBase64;
@@ -734,7 +765,7 @@ class HanassikStore extends ChangeNotifier {
     return _StorageItem(
       attachment.copyWith(
         id: id.value,
-        name: name.value,
+        name: sanitizedName,
         dataBase64: dataBase64,
         mimeType: mimeType == null || mimeType.isEmpty ? null : mimeType,
       ),

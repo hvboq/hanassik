@@ -1,10 +1,11 @@
 import 'dart:convert';
-import 'dart:typed_data';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'attachment_guard.dart';
 import 'hanassik_store.dart';
 import 'models.dart';
 
@@ -384,7 +385,20 @@ class RunsView extends StatelessWidget {
       return;
     }
 
+    var remainingEncodedBudget = store.remainingAttachmentEncodedBytes;
+    if (remainingEncodedBudget <= 0) {
+      _showError(context, '첨부파일을 저장하지 못했습니다.');
+      return;
+    }
+
+    final pickedPaths = <String>[];
+    String? appCacheDir;
+    String? pickerCacheDir;
+
     try {
+      appCacheDir = await PickerCacheBridge.getAppCacheDir();
+      pickerCacheDir = await PickerCacheBridge.getPickerCacheDir();
+
       final result = await FilePicker.pickFiles(
         allowMultiple: true,
         withData: false,
@@ -394,41 +408,76 @@ class RunsView extends StatelessWidget {
         return;
       }
 
+      for (final file in result.files) {
+        final path = file.path;
+        if (path != null && path.isNotEmpty) {
+          pickedPaths.add(path);
+        }
+      }
+
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
-      for (final file in result.files.take(remainingSlots)) {
-        if (file.size > HanassikStore.maxAttachmentBytes ||
+      for (final file in result.files) {
+        if (attachments.length >= remainingSlots) {
+          skippedCount++;
+          continue;
+        }
+
+        final filePath = file.path;
+        if (pickerCacheDir != null &&
+            filePath != null &&
+            filePath.isNotEmpty &&
+            !isFilePathWithinDirectory(pickerCacheDir, filePath)) {
+          skippedCount++;
+          continue;
+        }
+
+        final sanitizedName = sanitizeAttachmentFileName(
+          file.name,
+          maxLength: HanassikStore.maxAttachmentNameLength,
+        );
+        if (sanitizedName == null) {
+          skippedCount++;
+          continue;
+        }
+
+        final maxRawBytesByBudget = (remainingEncodedBudget ~/ 4) * 3;
+        final maxBytesForFile = min(
+          HanassikStore.maxAttachmentBytes,
+          maxRawBytesByBudget,
+        );
+        if (maxBytesForFile <= 0 ||
+            file.size < 0 ||
+            file.size > maxBytesForFile ||
             file.readStream == null) {
           skippedCount++;
           continue;
         }
-        final buffer = BytesBuilder();
-        var tooLarge = false;
-        await for (final chunk in file.readStream!) {
-          if (buffer.length + chunk.length > HanassikStore.maxAttachmentBytes) {
-            tooLarge = true;
-            break;
-          }
-          buffer.add(chunk);
-        }
-        if (tooLarge || buffer.isEmpty) {
+
+        final bytes = await readBoundedStream(
+          file.readStream!,
+          maxBytes: maxBytesForFile,
+        );
+        if (bytes == null) {
           skippedCount++;
           continue;
         }
-        final bytes = buffer.takeBytes();
+
+        final encoded = base64Encode(bytes);
+        if (encoded.length > remainingEncodedBudget) {
+          skippedCount++;
+          continue;
+        }
+        remainingEncodedBudget -= encoded.length;
 
         attachments.add(
           WorkAttachment(
-            id: _newAttachmentId(),
-            name: file.name,
-            dataBase64: base64Encode(bytes),
-            mimeType: _guessMimeType(file.name),
+            id: HanassikStore.createAttachmentId(),
+            name: sanitizedName,
+            dataBase64: encoded,
+            mimeType: _guessMimeType(sanitizedName),
           ),
         );
-      }
-
-      if (result.files.length > remainingSlots) {
-        skippedCount += result.files.length - remainingSlots;
       }
 
       final saved = await store.addAttachments(run.id, attachments);
@@ -450,12 +499,46 @@ class RunsView extends StatelessWidget {
         _showError(context, '첨부파일을 선택하지 못했습니다.');
       }
     } finally {
-      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
-        try {
-          await FilePicker.clearTemporaryFiles();
-        } on Object {
-          // The operating system can still evict the temporary cache.
-        }
+      await _cleanupPickerTemporaryFiles(
+        pickedPaths: pickedPaths,
+        appCacheDir: appCacheDir,
+        pickerCacheDir: pickerCacheDir,
+      );
+    }
+  }
+
+  Future<void> _cleanupPickerTemporaryFiles({
+    required List<String> pickedPaths,
+    required String? appCacheDir,
+    required String? pickerCacheDir,
+  }) async {
+    final shouldClearPlatformCache = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS);
+    if (!shouldClearPlatformCache && appCacheDir == null) {
+      return;
+    }
+
+    if (shouldClearPlatformCache) {
+      try {
+        await FilePicker.clearTemporaryFiles();
+      } on Object {
+        // Continue with bounded local cleanup below.
+      }
+    }
+
+    if (appCacheDir != null) {
+      for (final path in pickedPaths) {
+        deleteTemporaryFileWithinRoot(
+          appCacheDir,
+          path,
+          pruneEmptyParentWithinRoot: pickerCacheDir,
+        );
+      }
+      try {
+        await PickerCacheBridge.clearPickerCache();
+      } on Object {
+        // The operating system can still evict the temporary cache.
       }
     }
   }
@@ -760,10 +843,14 @@ class AttachmentTile extends StatelessWidget {
             height: 86,
             width: double.infinity,
             child: attachment.isImage
-                ? Image.memory(
-                    attachment.bytes,
+                ? Image(
+                    image: ResizeImage(
+                      MemoryImage(attachment.bytes),
+                      width: 396,
+                      height: 258,
+                      policy: ResizeImagePolicy.fit,
+                    ),
                     fit: BoxFit.cover,
-                    cacheHeight: 258,
                     errorBuilder: (context, _, __) =>
                         const Icon(Icons.broken_image_outlined),
                   )
@@ -1598,10 +1685,12 @@ String _formatDateTime(DateTime value) {
       '${twoDigits(value.hour)}:${twoDigits(value.minute)}';
 }
 
-String _newAttachmentId() => DateTime.now().microsecondsSinceEpoch.toString();
-
 String? _guessMimeType(String fileName) {
-  final extension = fileName.split('.').last.toLowerCase();
+  final dotIndex = fileName.lastIndexOf('.');
+  if (dotIndex <= 0 || dotIndex == fileName.length - 1) {
+    return null;
+  }
+  final extension = fileName.substring(dotIndex + 1).toLowerCase();
   return switch (extension) {
     'jpg' || 'jpeg' => 'image/jpeg',
     'png' => 'image/png',
