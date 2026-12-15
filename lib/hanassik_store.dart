@@ -99,6 +99,24 @@ class HanassikStore extends ChangeNotifier {
     'text/plain',
     'text/csv',
   };
+  static const _templateKeys = <String>{'id', 'title', 'steps'};
+  static const _runKeys = <String>{
+    'id',
+    'title',
+    'templateTitle',
+    'note',
+    'steps',
+    'checked',
+    'attachments',
+    'startedAt',
+    'endedAt',
+  };
+  static const _attachmentKeys = <String>{
+    'id',
+    'name',
+    'dataBase64',
+    'mimeType',
+  };
 
   static final RegExp _dotOnlyName = RegExp(r'^\.+$');
 
@@ -130,19 +148,19 @@ class HanassikStore extends ChangeNotifier {
       preferences,
       maxTotalStorageBytes: maxTotalStorageBytes,
     );
-    final hasSeededDefaults =
-        preferences.getBool(_hasSeededDefaultsKey) ?? false;
+    final seededFlag = store._readBoolPreference(_hasSeededDefaultsKey);
+    final hasSeededDefaults = seededFlag.value;
+    final recoveredSeededFlag = seededFlag.corrupted;
     final hasStoredTemplates = preferences.containsKey(_templatesKey);
-    final recoveredTemplates = store._loadTemplates();
-    final templatesBytes = utf8ByteLength(_encodeTemplates(store.templates));
-    final recoveredRuns = store._loadRuns(reservedBytes: templatesBytes);
-    store.recoveredFromStorage = recoveredTemplates || recoveredRuns;
+    final shouldSeedDefault = !hasSeededDefaults && !hasStoredTemplates;
 
-    if (!hasSeededDefaults && !hasStoredTemplates) {
-      final defaultTemplate = WorkTemplate(
+    final recoveredTemplates = store._loadTemplates();
+    WorkTemplate? defaultTemplate;
+    if (shouldSeedDefault) {
+      final candidate = WorkTemplate(
         id: _newId(),
         title: '신규 고객 온보딩',
-        steps: [
+        steps: const [
           '고객 요청 내용 확인',
           '필요 자료 체크',
           '담당자 배정',
@@ -150,19 +168,66 @@ class HanassikStore extends ChangeNotifier {
           '완료 후 결과 기록',
         ],
       );
-      await store._saveTemplates([defaultTemplate]);
-      store.templates.add(defaultTemplate);
-    }
-    if (!hasSeededDefaults &&
-        preferences.getBool(_hasSeededDefaultsKey) != true) {
-      await preferences.setBool(_hasSeededDefaultsKey, true);
+      final candidateEncoded = _encodeTemplates([candidate]);
+      if (_fitsSingleKeyWriteLimit(
+        candidateEncoded,
+        maxChars: maxTemplatesStorageLength,
+        maxBytes: min(
+          maxTemplatesWriteBytes,
+          max(0, store.maxTotalStorageBytes - 2),
+        ),
+      )) {
+        defaultTemplate = candidate;
+        store.templates.add(candidate);
+      }
     }
 
-    if (recoveredTemplates) {
-      await store._saveTemplates(store.templates, allowShrinkOverBudget: true);
-    }
-    if (recoveredRuns) {
+    final templatesNeedsWrite = recoveredTemplates || defaultTemplate != null;
+    final templatesEncoded = _encodeTemplates(store.templates);
+    final templatesRaw = store._readStringPreference(_templatesKey).value;
+    final templatesOnDiskBytes = templatesNeedsWrite
+        ? utf8ByteLength(templatesEncoded)
+        : (templatesRaw == null ? 0 : utf8ByteLength(templatesRaw));
+
+    final recoveredRuns = store._loadRuns(reservedBytes: templatesOnDiskBytes);
+    store.recoveredFromStorage =
+        recoveredTemplates || recoveredRuns || recoveredSeededFlag;
+
+    if (templatesNeedsWrite && recoveredRuns) {
+      final runsEncoded = _encodeRuns(store.runs);
+      final runsEncodedBytes = utf8ByteLength(runsEncoded);
+      final runsRaw = store._readStringPreference(_runsKey).value;
+      final runsRawBytes = runsRaw == null ? 0 : utf8ByteLength(runsRaw);
+      final templatesRawBytes =
+          templatesRaw == null ? 0 : utf8ByteLength(templatesRaw);
+      final writeRunsFirst = runsEncodedBytes < runsRawBytes ||
+          runsEncodedBytes + templatesRawBytes <= store.maxTotalStorageBytes;
+      if (writeRunsFirst) {
+        await store._saveEncodedRuns(runsEncoded, allowShrinkOverBudget: true);
+        await store._saveTemplates(
+          store.templates,
+          allowShrinkOverBudget: true,
+        );
+      } else {
+        await store._saveTemplates(
+          store.templates,
+          allowShrinkOverBudget: true,
+        );
+        await store._saveEncodedRuns(runsEncoded, allowShrinkOverBudget: true);
+      }
+    } else if (templatesNeedsWrite) {
+      await store._saveTemplates(
+        store.templates,
+        allowShrinkOverBudget: recoveredTemplates,
+      );
+    } else if (recoveredRuns) {
       await store._saveRuns(store.runs, allowShrinkOverBudget: true);
+    }
+
+    if (!hasSeededDefaults || recoveredSeededFlag) {
+      if (!store._isSeededFlagTrue()) {
+        await preferences.setBool(_hasSeededDefaultsKey, true);
+      }
     }
 
     return store;
@@ -507,7 +572,12 @@ class HanassikStore extends ChangeNotifier {
   }
 
   bool _loadTemplates() {
-    final raw = _preferences.getString(_templatesKey);
+    final stored = _readStringPreference(_templatesKey);
+    if (stored.corrupted) {
+      templates.clear();
+      return true;
+    }
+    final raw = stored.value;
     if (raw == null) {
       return false;
     }
@@ -542,8 +612,17 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var encoded = _encodeTemplates(loadedTemplates);
-    final maxAllowedTemplatesBytes =
-        min(maxTemplatesWriteBytes, maxTotalStorageBytes);
+    final maxAllowedTemplatesBytes = min(
+      maxTemplatesWriteBytes,
+      max(2, maxTotalStorageBytes - 2),
+    );
+    if (!_fitsSingleKeyWriteLimit(
+      raw,
+      maxChars: maxTemplatesStorageLength,
+      maxBytes: maxAllowedTemplatesBytes,
+    )) {
+      recovered = true;
+    }
     while (loadedTemplates.isNotEmpty &&
         !_fitsSingleKeyWriteLimit(
           encoded,
@@ -562,7 +641,12 @@ class HanassikStore extends ChangeNotifier {
   }
 
   bool _loadRuns({int reservedBytes = 0}) {
-    final raw = _preferences.getString(_runsKey);
+    final stored = _readStringPreference(_runsKey);
+    if (stored.corrupted) {
+      runs.clear();
+      return true;
+    }
+    final raw = stored.value;
     if (raw == null) {
       return false;
     }
@@ -616,6 +700,13 @@ class HanassikStore extends ChangeNotifier {
 
     final remainingTotalBytes = max(0, maxTotalStorageBytes - reservedBytes);
     final maxAllowedRunsBytes = min(maxRunsWriteBytes, remainingTotalBytes);
+    if (!_fitsSingleKeyWriteLimit(
+      raw,
+      maxChars: maxRunsStorageLength,
+      maxBytes: maxAllowedRunsBytes,
+    )) {
+      recovered = true;
+    }
     var encoded = _encodeRuns(loadedRuns);
     if (!_fitsSingleKeyWriteLimit(
       encoded,
@@ -702,18 +793,45 @@ class HanassikStore extends ChangeNotifier {
       return false;
     }
     final otherKey = isTemplates ? _runsKey : _templatesKey;
-    final otherRaw = _preferences.getString(otherKey);
+    final otherRaw = _readStringPreference(otherKey).value;
     final otherBytes = otherRaw == null ? 0 : utf8ByteLength(otherRaw);
     if (encodedBytes + otherBytes <= maxTotalStorageBytes) {
       return true;
     }
     if (allowShrinkOverBudget) {
-      final currentRaw = _preferences.getString(key);
+      final currentRaw = _readStringPreference(key).value;
       if (currentRaw != null && encodedBytes < utf8ByteLength(currentRaw)) {
         return true;
       }
     }
     return false;
+  }
+
+  _PreferenceRead<String?> _readStringPreference(String key) {
+    final raw = _preferences.get(key);
+    if (raw == null) {
+      return const _PreferenceRead(null, false);
+    }
+    if (raw is String) {
+      return _PreferenceRead(raw, false);
+    }
+    return const _PreferenceRead(null, true);
+  }
+
+  _PreferenceRead<bool> _readBoolPreference(String key) {
+    final raw = _preferences.get(key);
+    if (raw == null) {
+      return const _PreferenceRead(false, false);
+    }
+    if (raw is bool) {
+      return _PreferenceRead(raw, false);
+    }
+    return const _PreferenceRead(false, true);
+  }
+
+  bool _isSeededFlagTrue() {
+    final flag = _readBoolPreference(_hasSeededDefaultsKey);
+    return !flag.corrupted && flag.value;
   }
 
   Future<void> _saveTemplates(
@@ -732,7 +850,7 @@ class HanassikStore extends ChangeNotifier {
     if (!saved) {
       throw StateError('템플릿 저장에 실패했습니다.');
     }
-    if (_preferences.getBool(_hasSeededDefaultsKey) != true) {
+    if (!_isSeededFlagTrue()) {
       try {
         await _preferences.setBool(_hasSeededDefaultsKey, true);
       } on Object {
@@ -859,12 +977,17 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    return _buildTemplateItem(
+    final hasUnknownKeys = json.keys.any((key) => !_templateKeys.contains(key));
+    final built = _buildTemplateItem(
       title: json['title'],
       steps: steps,
       id: json['id'],
       seenIds: seenIds,
     );
+    if (built == null) {
+      return null;
+    }
+    return _StorageItem(built.value, built.recovered || hasUnknownKeys);
   }
 
   static _StorageItem<WorkRun>? _runFromStorage(
@@ -881,7 +1004,7 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    var recovered = false;
+    var recovered = json.keys.any((key) => !_runKeys.contains(key));
 
     final templateTitle = _normalizeRequiredText(
       json['templateTitle'],
@@ -1097,6 +1220,8 @@ class HanassikStore extends ChangeNotifier {
         recovered = true;
         continue;
       }
+      final hasUnknownKeys =
+          json.keys.any((key) => !_attachmentKeys.contains(key));
 
       final attachment = _normalizeAttachmentFields(
         rawId: json['id'],
@@ -1113,7 +1238,7 @@ class HanassikStore extends ChangeNotifier {
 
       totalImagePixels += attachment.imagePixels;
       attachments.add(attachment.value);
-      recovered = recovered || attachment.recovered;
+      recovered = recovered || attachment.recovered || hasUnknownKeys;
     }
 
     return _StorageList(attachments, recovered);
@@ -2182,6 +2307,13 @@ class _StorageList<T> {
 
   final List<T> values;
   final bool recovered;
+}
+
+class _PreferenceRead<T> {
+  const _PreferenceRead(this.value, this.corrupted);
+
+  final T value;
+  final bool corrupted;
 }
 
 class _NormalizedAttachment {

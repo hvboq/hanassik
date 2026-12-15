@@ -1517,6 +1517,163 @@ void main() {
     expect(() => run.steps.add('x'), throwsUnsupportedError);
     expect(() => run.checked.add(true), throwsUnsupportedError);
   });
+
+  test(
+      'recovers from wrong-typed SharedPreferences entries without throwing TypeError',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': 'not-a-bool',
+      _templatesKey: 12345,
+      _runsKey: true,
+    });
+
+    final store = await HanassikStore.load();
+    final preferences = await SharedPreferences.getInstance();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.templates, isEmpty);
+    expect(store.runs, isEmpty);
+    expect(preferences.getString(_templatesKey), '[]');
+    expect(preferences.getString(_runsKey), '[]');
+    expect(preferences.getBool('hanassik.hasSeededDefaults'), isTrue);
+
+    expect(await store.addTemplate('복구 후 템플릿', ['확인']), isTrue);
+    expect(store.templates, hasLength(1));
+  });
+
+  test(
+      'recovers dual-key budget conflicts and default seeding when runs fill storage',
+      () async {
+    final twoMiBBase64 = base64Encode(Uint8List(2 * 1024 * 1024));
+    final oversizedRuns = jsonEncode([
+      for (var i = 0; i < 3; i++)
+        {
+          'id': 'run-$i',
+          'templateTitle': '초과 업무 $i',
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'att-$i',
+              'name': 'blob-$i.bin',
+              'dataBase64': twoMiBBase64,
+            },
+          ],
+        },
+    ]);
+
+    // 1. Empty malformed templates (0 bytes -> 2 bytes "[]") + oversized runs
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: '',
+      _runsKey: oversizedRuns,
+    });
+    final emptyTplStore = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    expect(emptyTplStore.recoveredFromStorage, isTrue);
+    expect(emptyTplStore.templates, isEmpty);
+    expect(emptyTplStore.runs, hasLength(3));
+
+    // 2. Template growing on ID regeneration + oversized runs under web budget
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: jsonEncode([
+        {
+          'id': '',
+          'title': '아이디 생성',
+          'steps': ['단계']
+        },
+      ]),
+      _runsKey: oversizedRuns,
+    });
+    final grownTplStore = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    expect(grownTplStore.recoveredFromStorage, isTrue);
+    expect(grownTplStore.templates, hasLength(1));
+    expect(grownTplStore.templates.single.id, isNotEmpty);
+
+    // 3. Default template seeding when runs already exceed total budget
+    SharedPreferences.setMockInitialValues({
+      _runsKey: oversizedRuns,
+    });
+    final seededStore = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    expect(seededStore.recoveredFromStorage, isTrue);
+    expect(seededStore.templates, hasLength(1));
+    expect(seededStore.templates.single.title, '신규 고객 온보딩');
+    final prefsAfterSeed = await SharedPreferences.getInstance();
+    final combinedBytes =
+        HanassikStore.utf8ByteLength(prefsAfterSeed.getString(_templatesKey)!) +
+            HanassikStore.utf8ByteLength(prefsAfterSeed.getString(_runsKey)!);
+    expect(
+      combinedBytes,
+      lessThanOrEqualTo(HanassikStore.maxWebTotalStorageBytes),
+    );
+  });
+
+  test(
+      'compacts bloated raw JSON with whitespace or unknown fields so writes are not blocked',
+      () async {
+    // 1. Unknown field smuggling oversized payload in runs
+    final bloatedRuns = jsonEncode([
+      {
+        'id': 'r1',
+        'title': '정상 업무',
+        'templateTitle': '정상 업무',
+        'note': '',
+        'steps': ['확인'],
+        'checked': [false],
+        'attachments': [
+          {
+            'id': 'a1',
+            'name': 'note.txt',
+            'dataBase64': 'AA==',
+            'mimeType': 'text/plain',
+            'smuggled': 'x' * 1000,
+          },
+        ],
+        'startedAt': '2026-06-24T00:00:00.000Z',
+        'endedAt': null,
+        'junk': 'A' * (HanassikStore.maxWebTotalStorageBytes + 10000),
+      },
+    ]);
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: '[]',
+      _runsKey: bloatedRuns,
+    });
+
+    final store = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    final prefs = await SharedPreferences.getInstance();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs, hasLength(1));
+    expect(prefs.getString(_runsKey), isNot(contains('junk')));
+    expect(prefs.getString(_runsKey), isNot(contains('smuggled')));
+    expect(await store.addTemplate('새 템플릿', ['단계']), isTrue);
+
+    // 2. Oversized whitespace-padded empty runs array
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: '[]',
+      _runsKey: '[${' ' * (HanassikStore.maxWebTotalStorageBytes + 1000)}]',
+    });
+
+    final paddedStore = await HanassikStore.load(
+      maxTotalStorageBytes: HanassikStore.maxWebTotalStorageBytes,
+    );
+    final paddedPrefs = await SharedPreferences.getInstance();
+
+    expect(paddedStore.recoveredFromStorage, isTrue);
+    expect(paddedPrefs.getString(_runsKey), '[]');
+    expect(await paddedStore.addTemplate('공백 복구 후 템플릿', ['단계']), isTrue);
+  });
 }
 
 class _SpySharedPreferences implements SharedPreferences {
@@ -1551,6 +1708,9 @@ class _SpySharedPreferences implements SharedPreferences {
     }
     return _inner.setBool(key, value);
   }
+
+  @override
+  Object? get(String key) => _inner.get(key);
 
   @override
   String? getString(String key) => _inner.getString(key);
