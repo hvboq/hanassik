@@ -108,37 +108,39 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
     final previous = FilePickerPlatform.instance;
     final cancelledPicker = TestFilePicker(returnNull: true);
     FilePickerPlatform.instance = cancelledPicker;
     addTearDown(() => FilePickerPlatform.instance = previous);
 
-    await tester.pumpWidget(const HanassikApp());
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Tab, '템플릿'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('이 템플릿으로 시작'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('시작'));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('첨부'));
-    await tester.tap(find.text('첨부'));
-    await tester.pumpAndSettle();
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const HanassikApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, '템플릿'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('이 템플릿으로 시작'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('시작'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
 
-    expect(cancelledPicker.clearTemporaryFilesCount, 1);
+      expect(cancelledPicker.clearTemporaryFilesCount, 1);
 
-    final failingPicker = TestFilePicker(
-      errorToThrow: StateError('picker failed'),
-    );
-    FilePickerPlatform.instance = failingPicker;
-    await tester.tap(find.text('첨부'));
-    await tester.pumpAndSettle();
+      final failingPicker = TestFilePicker(
+        errorToThrow: StateError('picker failed'),
+      );
+      FilePickerPlatform.instance = failingPicker;
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
 
-    expect(failingPicker.clearTemporaryFilesCount, 1);
-    expect(find.text('첨부파일을 선택하지 못했습니다.'), findsOneWidget);
+      expect(failingPicker.clearTemporaryFilesCount, 1);
+      expect(find.text('첨부파일을 선택하지 못했습니다.'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 
   testWidgets(
@@ -148,9 +150,6 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-
     final tempCache = Directory.systemTemp.createTempSync('hanassik_cache_');
     final pickerDir = Directory('${tempCache.path}/file_picker/1234')
       ..createSync(recursive: true);
@@ -220,17 +219,22 @@ void main() {
     FilePickerPlatform.instance = picker;
     addTearDown(() => FilePickerPlatform.instance = previous);
 
-    await tester.pumpWidget(const HanassikApp());
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(Tab, '템플릿'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('이 템플릿으로 시작'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('시작'));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('첨부'));
-    await tester.tap(find.text('첨부'));
-    await tester.pumpAndSettle();
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const HanassikApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, '템플릿'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('이 템플릿으로 시작'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('시작'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
 
     expect(escapedStreamOpened, isFalse);
     expect(oversizedStreamOpened, isFalse);
