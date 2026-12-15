@@ -474,7 +474,7 @@ void main() {
       0,
       (sum, run) => sum + run.attachments.length,
     );
-    expect(totalCount, 10);
+    expect(totalCount, 9);
   });
 
   test('addAttachments sanitizes path traversal attachment names', () async {

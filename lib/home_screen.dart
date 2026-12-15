@@ -396,9 +396,6 @@ class RunsView extends StatelessWidget {
     String? pickerCacheDir;
 
     try {
-      appCacheDir = await PickerCacheBridge.getAppCacheDir();
-      pickerCacheDir = await PickerCacheBridge.getPickerCacheDir();
-
       final result = await FilePicker.pickFiles(
         allowMultiple: true,
         withData: false,
@@ -413,6 +410,11 @@ class RunsView extends StatelessWidget {
         if (path != null && path.isNotEmpty) {
           pickedPaths.add(path);
         }
+      }
+
+      if (pickedPaths.isNotEmpty) {
+        appCacheDir = await PickerCacheBridge.getAppCacheDir();
+        pickerCacheDir = await PickerCacheBridge.getPickerCacheDir();
       }
 
       final attachments = <WorkAttachment>[];
@@ -493,7 +495,8 @@ class RunsView extends StatelessWidget {
           ? '첨부파일 ${attachments.length}개를 추가했습니다.'
           : '첨부파일 ${attachments.length}개를 추가하고 $skippedCount개는 제외했습니다.';
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(message)));
     } on Object {
       if (context.mounted) {
         _showError(context, '첨부파일을 선택하지 못했습니다.');
@@ -519,9 +522,10 @@ class RunsView extends StatelessWidget {
       return;
     }
 
+    var platformCleared = false;
     if (shouldClearPlatformCache) {
       try {
-        await FilePicker.clearTemporaryFiles();
+        platformCleared = await FilePicker.clearTemporaryFiles() ?? false;
       } on Object {
         // Continue with bounded local cleanup below.
       }
@@ -535,6 +539,9 @@ class RunsView extends StatelessWidget {
           pruneEmptyParentWithinRoot: pickerCacheDir,
         );
       }
+    }
+
+    if (appCacheDir != null || !platformCleared) {
       try {
         await PickerCacheBridge.clearPickerCache();
       } on Object {
@@ -1663,9 +1670,11 @@ Future<bool> _confirmDelete(
 }
 
 void _showError(BuildContext context, String message) {
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(content: Text(message)),
-  );
+  ScaffoldMessenger.of(context)
+    ..clearSnackBars()
+    ..showSnackBar(
+      SnackBar(content: Text(message)),
+    );
 }
 
 String _formatRunTimes(WorkRun run) {
