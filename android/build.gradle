@@ -14,22 +14,6 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
-    if (project.name == "file_picker") {
-        def builtInKotlin = (providers.gradleProperty("android.builtInKotlin").orNull ?: "true").toBoolean()
-        if (!builtInKotlin) {
-            project.plugins.withId("com.android.library") {
-                if (!project.plugins.hasPlugin("org.jetbrains.kotlin.android") &&
-                        !project.plugins.hasPlugin("kotlin-android")) {
-                    project.plugins.apply("org.jetbrains.kotlin.android")
-                }
-                project.plugins.withId("org.jetbrains.kotlin.android") {
-                    def jvmTargetClass = project.plugins.getPlugin("org.jetbrains.kotlin.android")
-                            .class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
-                    project.extensions.getByName("kotlin").compilerOptions.jvmTarget.set(jvmTargetClass.JVM_17)
-                }
-            }
-        }
-    }
 }
 
 tasks.register("clean", Delete) {

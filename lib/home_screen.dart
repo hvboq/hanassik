@@ -397,16 +397,12 @@ class RunsView extends StatelessWidget {
     String? pickerCacheDir;
 
     try {
-      final result = await FilePicker.pickFiles(
-        allowMultiple: true,
-        withData: false,
-        withReadStream: true,
-      );
-      if (result == null || result.files.isEmpty) {
+      final files = await FilePicker.pickFiles();
+      if (files.isEmpty) {
         return;
       }
 
-      for (final file in result.files) {
+      for (final file in files) {
         final path = file.path;
         if (path != null && path.isNotEmpty) {
           pickedPaths.add(path);
@@ -420,7 +416,7 @@ class RunsView extends StatelessWidget {
 
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
-      for (final file in result.files) {
+      for (final file in files) {
         if (attachments.length >= remainingSlots) {
           skippedCount++;
           continue;
@@ -449,16 +445,20 @@ class RunsView extends StatelessWidget {
           HanassikStore.maxAttachmentBytes,
           maxRawBytesByBudget,
         );
-        if (maxBytesForFile <= 0 ||
-            file.size < 0 ||
-            file.size > maxBytesForFile ||
-            file.readStream == null) {
+        if (maxBytesForFile <= 0) {
+          skippedCount++;
+          continue;
+        }
+
+        final knownLength = file.lengthSync() ?? await file.length();
+        if (knownLength != null &&
+            (knownLength <= 0 || knownLength > maxBytesForFile)) {
           skippedCount++;
           continue;
         }
 
         final bytes = await readBoundedStream(
-          file.readStream!,
+          file.readAsByteStream(),
           maxBytes: maxBytesForFile,
         );
         if (bytes == null) {
@@ -526,7 +526,8 @@ class RunsView extends StatelessWidget {
     var platformCleared = false;
     if (shouldClearPlatformCache) {
       try {
-        platformCleared = await FilePicker.clearTemporaryFiles() ?? false;
+        await FilePicker.clearTemporaryFiles();
+        platformCleared = true;
       } on Object {
         // Continue with bounded local cleanup below.
       }
