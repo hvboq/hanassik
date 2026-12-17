@@ -1,10 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
-import 'package:file_picker/src/platform/file_picker_platform_interface.dart';
 import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
@@ -16,67 +16,166 @@ import 'package:hanassik/main.dart';
 import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+class _ControlledSharedPreferences extends Fake implements SharedPreferences {
+  final Map<String, Object> _data = {};
+  bool failWrites = false;
+  Completer<bool>? writeCompleter;
+
+  @override
+  bool containsKey(String key) => _data.containsKey(key);
+
+  @override
+  Object? get(String key) => _data[key];
+
+  @override
+  bool? getBool(String key) => _data[key] as bool?;
+
+  @override
+  String? getString(String key) => _data[key] as String?;
+
+  @override
+  Future<bool> setBool(String key, bool value) async {
+    if (failWrites) {
+      return false;
+    }
+    _data[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (writeCompleter != null) {
+      final result = await writeCompleter!.future;
+      if (!result) {
+        return false;
+      }
+      _data[key] = value;
+      return true;
+    }
+    if (failWrites) {
+      return false;
+    }
+    _data[key] = value;
+    return true;
+  }
+}
+
 const _oneByOnePngBase64 =
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+final class _FakePlatformFile extends PlatformFile {
+  _FakePlatformFile({
+    required this.name,
+    String? path,
+    Uri? customUri,
+    int? syncLength,
+    Future<int?> Function()? asyncLength,
+    Stream<Uint8List> Function()? streamBuilder,
+  })  : _path = path,
+        _customUri = customUri,
+        _syncLength = syncLength,
+        _asyncLength = asyncLength,
+        _streamBuilder = streamBuilder;
+
+  @override
+  final String name;
+
+  final String? _path;
+  final Uri? _customUri;
+  final int? _syncLength;
+  final Future<int?> Function()? _asyncLength;
+  final Stream<Uint8List> Function()? _streamBuilder;
+
+  bool readAsByteStreamCalled = false;
+  bool readAsBytesCalled = false;
+
+  @override
+  Uri get uri =>
+      _customUri ?? (_path != null ? Uri.file(_path) : Uri.file(name));
+
+  @override
+  String? get path => _customUri != null ? super.path : _path;
+
+  @override
+  Never get xFile => throw UnimplementedError();
+
+  @override
+  int? lengthSync() => _syncLength;
+
+  @override
+  Future<int?> length() =>
+      _asyncLength != null ? _asyncLength() : Future.value(_syncLength);
+
+  @override
+  Future<Uint8List> readAsBytes() {
+    readAsBytesCalled = true;
+    throw UnsupportedError('readAsBytes should not be called');
+  }
+
+  @override
+  Stream<Uint8List> readAsByteStream() {
+    readAsByteStreamCalled = true;
+    return _streamBuilder?.call() ?? const Stream.empty();
+  }
+}
 
 class TestFilePicker extends FilePickerPlatform {
   TestFilePicker([
     this.files,
     this.pickFilesError,
     this.clearTemporaryFilesError,
-    this.returnNull = false,
+    this.returnEmpty = false,
+    this.onPick,
   ]);
 
   final List<PlatformFile>? files;
   final Object? pickFilesError;
   final Object? clearTemporaryFilesError;
-  final bool returnNull;
-  bool? requestedStream;
-  bool? requestedMultiple;
+  final bool returnEmpty;
+  final Future<List<PlatformFile>> Function()? onPick;
   int clearTemporaryFilesCount = 0;
+  int pickFilesCallCount = 0;
 
   @override
-  Future<FilePickerResult?> pickFiles({
+  Future<List<PlatformFile>> pickFiles({
     String? dialogTitle,
     String? initialDirectory,
     FileType type = FileType.any,
     List<String>? allowedExtensions,
     Function(FilePickerStatus)? onFileLoading,
     int compressionQuality = 0,
-    bool allowMultiple = false,
-    bool withData = false,
-    bool withReadStream = false,
-    bool lockParentWindow = false,
-    bool readSequential = false,
-    bool cancelUploadOnWindowBlur = true,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
   }) async {
-    requestedStream = withReadStream && !withData;
-    requestedMultiple = allowMultiple;
+    pickFilesCallCount++;
+    if (onPick != null) {
+      return onPick!();
+    }
     if (pickFilesError != null) {
       throw pickFilesError!;
     }
-    if (returnNull) {
-      return null;
+    if (returnEmpty) {
+      return const [];
     }
-    return FilePickerResult(
-      files ??
-          [
-            PlatformFile(
-              name: 'sample.txt',
-              size: 3,
-              readStream: Stream.value([1, 2, 3]),
-            ),
-          ],
-    );
+    return files ??
+        [
+          _FakePlatformFile(
+            name: 'sample.txt',
+            syncLength: 3,
+            streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+          ),
+        ];
   }
 
   @override
-  Future<bool?> clearTemporaryFiles() async {
+  Future<void> clearTemporaryFiles() async {
     clearTemporaryFilesCount++;
     if (clearTemporaryFilesError != null) {
       throw clearTemporaryFilesError!;
     }
-    return true;
   }
 }
 
@@ -93,7 +192,12 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     final previous = FilePickerPlatform.instance;
-    final picker = TestFilePicker();
+    final sampleFile = _FakePlatformFile(
+      name: 'sample.txt',
+      syncLength: 3,
+      streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+    );
+    final picker = TestFilePicker([sampleFile]);
     FilePickerPlatform.instance = picker;
     addTearDown(() => FilePickerPlatform.instance = previous);
 
@@ -109,8 +213,9 @@ void main() {
     await tester.tap(find.text('첨부'));
     await tester.pumpAndSettle();
 
-    expect(picker.requestedStream, isTrue);
-    expect(picker.requestedMultiple, isTrue);
+    expect(sampleFile.readAsByteStreamCalled, isTrue);
+    expect(sampleFile.readAsBytesCalled, isFalse);
+    expect(picker.pickFilesCallCount, 1);
     expect(picker.clearTemporaryFilesCount, 1);
     expect(find.text('sample.txt'), findsOneWidget);
   });
@@ -224,17 +329,17 @@ void main() {
 
     var oversizedChunksRead = 0;
     var excessStreamRead = false;
-    Stream<List<int>> oversizedStream() async* {
-      final chunk = List<int>.filled(512 * 1024, 65);
+    Stream<Uint8List> oversizedStream() async* {
+      final chunk = Uint8List.fromList(List<int>.filled(512 * 1024, 65));
       for (var i = 0; i < 10; i++) {
         oversizedChunksRead++;
         yield chunk;
       }
     }
 
-    Stream<List<int>> excessStream() async* {
+    Stream<Uint8List> excessStream() async* {
       excessStreamRead = true;
-      yield [1, 2, 3];
+      yield Uint8List.fromList([1, 2, 3]);
     }
 
     final bombPng = BytesBuilder()
@@ -247,38 +352,41 @@ void main() {
           .buffer
           .asUint8List())
       ..add([0, 0, 0, 0]);
+    final bombPngBytes = bombPng.takeBytes();
 
     final previous = FilePickerPlatform.instance;
     final picker = TestFilePicker([
-      PlatformFile(
+      _FakePlatformFile(
         name: 'oversized.bin',
-        size: 100, // Deliberately understated metadata to exercise stream cap
-        readStream: oversizedStream(),
+        syncLength:
+            100, // Deliberately understated metadata to exercise stream cap
+        streamBuilder: oversizedStream,
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'bomb.png',
-        size: bombPng.length,
-        readStream: Stream.value(bombPng.takeBytes()),
+        syncLength: bombPngBytes.length,
+        streamBuilder: () => Stream.value(bombPngBytes),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'fake.png',
-        size: 5,
-        readStream: Stream.value(utf8.encode('hello')),
+        syncLength: 5,
+        streamBuilder: () =>
+            Stream.value(Uint8List.fromList(utf8.encode('hello'))),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'ok1.txt',
-        size: 3,
-        readStream: Stream.value([1, 2, 3]),
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'ok2.txt',
-        size: 3,
-        readStream: Stream.value([4, 5, 6]),
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([4, 5, 6])),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'sixth-excess.txt',
-        size: 3,
-        readStream: excessStream(),
+        syncLength: 3,
+        streamBuilder: excessStream,
       ),
     ]);
     FilePickerPlatform.instance = picker;
@@ -419,31 +527,31 @@ void main() {
 
     final previous = FilePickerPlatform.instance;
     final picker = TestFilePicker([
-      PlatformFile(
+      _FakePlatformFile(
         name: '../../file_picker_evil/evil.txt',
         path: escapedFile.path,
-        size: 7,
-        readStream: Stream<List<int>>.multi((controller) {
+        syncLength: 7,
+        streamBuilder: () => Stream<Uint8List>.multi((controller) {
           escapedStreamOpened = true;
-          controller.add([1, 2, 3]);
+          controller.add(Uint8List.fromList([1, 2, 3]));
           controller.close();
         }),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'huge.bin',
         path: oversizedFile.path,
-        size: HanassikStore.maxAttachmentBytes + 1,
-        readStream: Stream<List<int>>.multi((controller) {
+        syncLength: HanassikStore.maxAttachmentBytes + 1,
+        streamBuilder: () => Stream<Uint8List>.multi((controller) {
           oversizedStreamOpened = true;
-          controller.add([1]);
+          controller.add(Uint8List.fromList([1]));
           controller.close();
         }),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'ok.png',
         path: validFile.path,
-        size: validFile.lengthSync(),
-        readStream: Stream.value(base64Decode(_oneByOnePngBase64)),
+        syncLength: validFile.lengthSync(),
+        streamBuilder: () => Stream.value(base64Decode(_oneByOnePngBase64)),
       ),
     ]);
     FilePickerPlatform.instance = picker;
@@ -818,37 +926,44 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     var dotDotStreamRead = false;
-    Stream<List<int>> dotDotStream() async* {
+    Stream<Uint8List> dotDotStream() async* {
       dotDotStreamRead = true;
-      yield [1, 2, 3];
+      yield Uint8List.fromList([1, 2, 3]);
     }
 
     final previous = FilePickerPlatform.instance;
     final picker = TestFilePicker([
-      PlatformFile(
+      _FakePlatformFile(
         name: '..',
-        size: 3,
-        readStream: dotDotStream(),
+        syncLength: 3,
+        streamBuilder: dotDotStream,
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: '../../etc/passwd',
-        size: 4,
-        readStream: Stream.value(utf8.encode('test')),
+        syncLength: 4,
+        streamBuilder: () =>
+            Stream.value(Uint8List.fromList(utf8.encode('test'))),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'vector\u202E.svg',
-        size: 26,
-        readStream: Stream.value(utf8.encode('<svg onload=alert(1)></svg>')),
+        syncLength: 26,
+        streamBuilder: () => Stream.value(
+          Uint8List.fromList(utf8.encode('<svg onload=alert(1)></svg>')),
+        ),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'fake.pdf',
-        size: 20,
-        readStream: Stream.value(utf8.encode('<html>not-pdf</html>')),
+        syncLength: 20,
+        streamBuilder: () => Stream.value(
+          Uint8List.fromList(utf8.encode('<html>not-pdf</html>')),
+        ),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'real.pdf',
-        size: 9,
-        readStream: Stream.value(utf8.encode('%PDF-1.7\n')),
+        syncLength: 9,
+        streamBuilder: () => Stream.value(
+          Uint8List.fromList(utf8.encode('%PDF-1.7\n')),
+        ),
       ),
     ]);
     FilePickerPlatform.instance = picker;
@@ -923,15 +1038,15 @@ void main() {
 
     final previous = FilePickerPlatform.instance;
     final picker = TestFilePicker([
-      PlatformFile(
+      _FakePlatformFile(
         name: 'flood.gif',
-        size: floodGifBytes.length,
-        readStream: Stream.value(floodGifBytes),
+        syncLength: floodGifBytes.length,
+        streamBuilder: () => Stream.value(floodGifBytes),
       ),
-      PlatformFile(
+      _FakePlatformFile(
         name: 'ok.txt',
-        size: 3,
-        readStream: Stream.value([1, 2, 3]),
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
       ),
     ]);
     FilePickerPlatform.instance = picker;
@@ -1027,5 +1142,489 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('"업무제목" 업무를 시작했습니다.'), findsOneWidget);
+  });
+
+  testWidgets(
+      'reopening app with a note-free run does not show recovery banner',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+
+    await tester.pumpWidget(HanassikApp(key: UniqueKey()));
+    await tester.pumpAndSettle();
+
+    expect(find.text('신규 고객 온보딩'), findsOneWidget);
+    expect(find.text('일부 저장 데이터가 손상되어 사용할 수 있는 항목만 복구했습니다.'), findsNothing);
+  });
+
+  testWidgets(
+      'keeps template and run cards intact when swipe deletion fails or is delayed',
+      (tester) async {
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.addTemplate('삭제 테스트 템플릿', ['단계 1']);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '삭제 테스트 업무', steps: ['단계 1']),
+    );
+    prefs.failWrites = true;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final runDismissible = find.ancestor(
+      of: find.text('삭제 테스트 업무'),
+      matching: find.byType(Dismissible),
+    );
+    await tester.drag(runDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('진행 업무를 삭제하지 못했습니다.'), findsOneWidget);
+    expect(find.text('삭제 테스트 업무'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    final templateDismissible = find.ancestor(
+      of: find.text('삭제 테스트 템플릿'),
+      matching: find.byType(Dismissible),
+    );
+    await tester.drag(templateDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('템플릿을 삭제하지 못했습니다.'), findsOneWidget);
+    expect(find.text('삭제 테스트 템플릿'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(Tab, '진행 업무'));
+    await tester.pumpAndSettle();
+
+    prefs.failWrites = false;
+    final pendingWrite = Completer<bool>();
+    prefs.writeCompleter = pendingWrite;
+
+    await tester.drag(runDismissible, const Offset(-500, 0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+
+    pendingWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('삭제 테스트 업무'), findsNothing);
+  });
+
+  testWidgets(
+      'removing a focused step field during IME input does not dispose controller early',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(TextFormField, '체크 항목 2'));
+    await tester.pump();
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: '가',
+        selection: TextSelection.collapsed(offset: 1),
+        composing: TextRange(start: 0, end: 1),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byTooltip('항목 삭제').at(1));
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.widgetWithText(TextFormField, '체크 항목 2'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('항목 삭제').at(1));
+    tester.testTextInput.updateEditingValue(
+      const TextEditingValue(
+        text: 'abc',
+        selection: TextSelection.collapsed(offset: 3),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.widgetWithText(TextFormField, '체크 항목 2'), findsNothing);
+  });
+
+  testWidgets(
+      'validates off-screen template title instead of silently discarding steps',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    final listFinder = find.byType(ReorderableListView);
+    for (var i = 0; i < 12; i++) {
+      await tester.drag(listFinder, const Offset(0, -300));
+      await tester.pump();
+      await tester.tap(find.text('항목 추가'));
+      await tester.pump();
+    }
+
+    await tester.drag(listFinder, const Offset(0, -500));
+    await tester.pump();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 15'),
+      '마지막 단계',
+    );
+    await tester.drag(listFinder, const Offset(0, -500));
+    await tester.pump();
+
+    expect(find.widgetWithText(TextFormField, '템플릿 이름'), findsNothing);
+
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('업무 템플릿 만들기'), findsOneWidget);
+    expect(find.text('템플릿 이름을 입력하세요.'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '긴 체크리스트',
+    );
+    for (var i = 0; i < 4; i++) {
+      await tester.drag(listFinder, const Offset(0, -500));
+      await tester.pump();
+    }
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('긴 체크리스트'), findsOneWidget);
+    expect(find.text('1. 마지막 단계'), findsOneWidget);
+  });
+
+  testWidgets(
+      'dismissing template or run sheets during async save does not pop home screen',
+      (tester) async {
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.addTemplate('기본 템플릿', ['단계 1']);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '지연 저장 템플릿',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 1'),
+      '단계 1',
+    );
+
+    final templateWrite = Completer<bool>();
+    prefs.writeCompleter = templateWrite;
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pump();
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pump(const Duration(milliseconds: 50));
+    templateWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('하나씩'), findsOneWidget);
+
+    prefs.writeCompleter = null;
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작').first);
+    await tester.pumpAndSettle();
+
+    final runWrite = Completer<bool>();
+    prefs.writeCompleter = runWrite;
+    await tester.tap(find.text('시작'));
+    await tester.pump();
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pump(const Duration(milliseconds: 50));
+    runWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('하나씩'), findsOneWidget);
+  });
+
+  testWidgets(
+      'skips unreadable attachment stream without aborting remaining valid files',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '첨부 업무', steps: ['1']));
+
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = TestFilePicker([
+      _FakePlatformFile(
+        name: 'broken.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream<Uint8List>.error(
+          const FileSystemException('unreadable'),
+        ),
+      ),
+      _FakePlatformFile(
+        name: 'good.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+      ),
+    ]);
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('good.txt'), findsOneWidget);
+    expect(find.text('broken.txt'), findsNothing);
+    expect(find.text('첨부파일 1개를 추가하고 1개는 제외했습니다.'), findsOneWidget);
+  });
+
+  testWidgets(
+      'guards duplicate attach taps, reports save errors accurately, and ignores duplicate delete taps',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '첨부 업무', steps: ['1']));
+
+    final pickCompleter = Completer<List<PlatformFile>>();
+    final picker = TestFilePicker(
+      null,
+      null,
+      null,
+      false,
+      () => pickCompleter.future,
+    );
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('첨부'));
+    await tester.pump();
+    await tester.tap(find.text('첨부'));
+    await tester.pump();
+
+    pickCompleter.complete(const []);
+    await tester.pumpAndSettle();
+    expect(picker.pickFilesCallCount, 1);
+
+    prefs.failWrites = true;
+    FilePickerPlatform.instance = TestFilePicker([
+      _FakePlatformFile(
+        name: 'ok.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+      ),
+    ]);
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+    expect(find.text('첨부파일을 저장하지 못했습니다.'), findsOneWidget);
+
+    prefs.failWrites = false;
+    await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'att-del',
+        name: 'delete-me.txt',
+        dataBase64: base64Encode([1, 2, 3]),
+      ),
+    ]);
+    await tester.pumpAndSettle();
+
+    final deleteWrite = Completer<bool>();
+    prefs.writeCompleter = deleteWrite;
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    await tester.pump();
+
+    deleteWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('delete-me.txt'), findsNothing);
+    expect(find.text('첨부파일을 삭제하지 못했습니다.'), findsNothing);
+  });
+
+  testWidgets('renders empty state without layout overflow on short viewports',
+      (tester) async {
+    tester.view.physicalSize = const Size(640, 260);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('진행 중인 업무가 없습니다'), findsOneWidget);
+  });
+
+  testWidgets(
+      'fails closed on Android when pickerCacheDir is unavailable and rejects malformed file URIs',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final tempDir = Directory.systemTemp.createTempSync('hanassik_failclosed_');
+    final diskFile = File('${tempDir.path}/secret.txt')
+      ..writeAsStringSync('secret');
+    addTearDown(() {
+      if (tempDir.existsSync()) {
+        tempDir.deleteSync(recursive: true);
+      }
+    });
+
+    var diskStreamOpened = false;
+    var malformedUriStreamOpened = false;
+
+    PickerCacheBridge.pickerCacheDirOverride = () async => null;
+    addTearDown(() {
+      PickerCacheBridge.pickerCacheDirOverride = null;
+    });
+
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = TestFilePicker([
+      _FakePlatformFile(
+        name: 'secret.txt',
+        path: diskFile.path,
+        syncLength: 6,
+        streamBuilder: () => Stream<Uint8List>.multi((controller) {
+          diskStreamOpened = true;
+          controller.add(Uint8List.fromList([1, 2, 3]));
+          controller.close();
+        }),
+      ),
+      _FakePlatformFile(
+        name: 'host-uri.txt',
+        customUri: Uri.parse('file://evil.example/share/secret.txt'),
+        syncLength: 6,
+        streamBuilder: () => Stream<Uint8List>.multi((controller) {
+          malformedUriStreamOpened = true;
+          controller.add(Uint8List.fromList([4, 5, 6]));
+          controller.close();
+        }),
+      ),
+      _FakePlatformFile(
+        name: 'stream-only.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([7, 8, 9])),
+      ),
+    ]);
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const HanassikApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, '템플릿'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('이 템플릿으로 시작'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('시작'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+
+    expect(tester.takeException(), isNull);
+    expect(diskStreamOpened, isFalse);
+    expect(malformedUriStreamOpened, isFalse);
+    expect(find.text('secret.txt'), findsNothing);
+    expect(find.text('host-uri.txt'), findsNothing);
+    expect(find.text('stream-only.txt'), findsOneWidget);
+    expect(find.text('첨부파일 1개를 추가하고 2개는 제외했습니다.'), findsOneWidget);
   });
 }

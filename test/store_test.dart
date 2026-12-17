@@ -1744,6 +1744,261 @@ void main() {
     expect(paddedPrefs.getString(_runsKey), '[]');
     expect(await paddedStore.addTemplate('공백 복구 후 템플릿', ['단계']), isTrue);
   });
+
+  test('load preserves normal runs without notes without false recovery notice',
+      () async {
+    final store = await HanassikStore.load();
+    await store.startRun(store.templates.first);
+    await store.startRun(
+      store.templates.first,
+      title: '메모 있는 업무',
+      note: '정상 메모',
+    );
+    await store.toggleStep(store.runs.first.id, 0, true);
+
+    final reloaded = await HanassikStore.load();
+
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs, hasLength(2));
+    expect(reloaded.runs[1].note, '');
+    expect(reloaded.runs[0].note, '정상 메모');
+  });
+
+  test('failed mutation does not poison subsequent queued mutations', () async {
+    final inner = await SharedPreferences.getInstance();
+    final spy = _SpySharedPreferences(inner);
+    final store = HanassikStore(spy);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '오류 복구', steps: ['1', '2']),
+    );
+    final runId = store.runs.single.id;
+
+    spy.failSetString = true;
+    final first = store.toggleStep(runId, 0, true);
+    await expectLater(first, throwsStateError);
+    spy.failSetString = false;
+    await store.toggleStep(runId, 1, true);
+
+    expect(store.runs.single.checked, [false, true]);
+  });
+
+  test('addAttachments clears whitespace-only mimeType to null', () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '첨부', steps: ['확인']),
+    );
+
+    final saved = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'att1',
+        name: 'file.bin',
+        dataBase64: base64Encode([1, 2, 3]),
+        mimeType: '   ',
+      ),
+    ]);
+
+    expect(saved, isTrue);
+    expect(store.runs.single.attachments.single.mimeType, isNull);
+    expect(
+      WorkAttachment(
+        id: 'a',
+        name: 'a.png',
+        dataBase64: 'AQ==',
+        mimeType: 'image/png',
+      ).copyWith(clearMimeType: true).mimeType,
+      isNull,
+    );
+  });
+
+  test('truncating text preserves valid UTF-16 pairs and trims trailing space',
+      () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    final titleWithBoundaryEmoji =
+        '${'a' * (HanassikStore.maxTitleLength - 1)}😀';
+    final stepWithBoundarySpace =
+        '${'a' * (HanassikStore.maxStepLength - 1)} x';
+
+    final saved = await store.addTemplate(
+      titleWithBoundaryEmoji,
+      [stepWithBoundarySpace],
+    );
+
+    expect(saved, isTrue);
+    final storedTitle = store.templates.single.title;
+    final lastUnit = storedTitle.codeUnitAt(storedTitle.length - 1);
+    expect(lastUnit >= 0xD800 && lastUnit <= 0xDBFF, isFalse);
+    expect(storedTitle.length, lessThanOrEqualTo(HanassikStore.maxTitleLength));
+
+    final storedStep = store.templates.single.steps.single;
+    expect(storedStep, storedStep.trim());
+    expect(storedStep.length, lessThanOrEqualTo(HanassikStore.maxStepLength));
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+  });
+
+  test(
+      'addAttachments rejects truncated dot names and preserves UTF-16 safety across reloads',
+      () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '첨부', steps: ['확인']),
+    );
+
+    final rejected = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'dot-space',
+        name: '..${' ' * (HanassikStore.maxAttachmentNameLength - 2)}x.txt',
+        dataBase64: base64Encode([1, 2, 3]),
+      ),
+    ]);
+    expect(rejected, isFalse);
+
+    final saved = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'emoji-name',
+        name: '${'a' * (HanassikStore.maxAttachmentNameLength - 1)}😀.png',
+        dataBase64: base64Encode([4, 5, 6]),
+      ),
+    ]);
+    expect(saved, isTrue);
+
+    final storedName = store.runs.single.attachments.single.name;
+    final lastUnit = storedName.codeUnitAt(storedName.length - 1);
+    expect(lastUnit >= 0xD800 && lastUnit <= 0xDBFF, isFalse);
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs.single.attachments.single.name, storedName);
+  });
+
+  test('load does not let invalid runs or attachments pollute valid IDs',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'run-1',
+          'templateTitle': '',
+          'steps': [],
+        },
+        {
+          'id': 'run-1',
+          'title': '정상 업무',
+          'templateTitle': '정상 업무',
+          'note': '',
+          'steps': ['단계'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'att-1',
+              'name': 'broken.bin',
+              'dataBase64': 'not-valid-base64!!!',
+            },
+            {
+              'id': 'att-1',
+              'name': 'valid.txt',
+              'dataBase64': base64Encode([1, 2, 3]),
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs.single.id, 'run-1');
+    expect(store.runs.single.attachments.single.id, 'att-1');
+  });
+
+  test('load flags wrong-typed attachment mimeType as recovered and cleans it',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'run-1',
+          'title': '업무',
+          'templateTitle': '업무',
+          'note': '',
+          'steps': ['단계'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'att-1',
+              'name': 'valid.txt',
+              'dataBase64': base64Encode([1, 2, 3]),
+              'mimeType': 12345,
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs.single.attachments.single.mimeType, isNull);
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+  });
+
+  test(
+      'compacts many runs and attachments linearly to fit tight storage budget',
+      () async {
+    final payload = base64Encode(List<int>.filled(1024, 65));
+    final rawRuns = [
+      for (var r = 0; r < 20; r++)
+        {
+          'id': 'run-$r',
+          'title': '업무 $r',
+          'templateTitle': '템플릿 $r',
+          'note': '',
+          'steps': ['단계 1'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            for (var a = 0; a < 5; a++)
+              {
+                'id': 'att-$r-$a',
+                'name': 'file-$r-$a.txt',
+                'dataBase64': payload,
+                'mimeType': 'text/plain',
+              },
+          ],
+        },
+    ];
+    const tightBudget = 12 * 1024;
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: '[]',
+      _runsKey: jsonEncode(rawRuns),
+    });
+
+    final store = await HanassikStore.load(maxTotalStorageBytes: tightBudget);
+    final prefs = await SharedPreferences.getInstance();
+    final storedRuns = prefs.getString(_runsKey)!;
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(HanassikStore.utf8ByteLength(storedRuns) + 2,
+        lessThanOrEqualTo(tightBudget));
+    expect(store.runs, isNotEmpty);
+    expect(store.runs.first.id, 'run-0');
+    expect(store.runs.first.attachments, isNotEmpty);
+    expect(store.runs.last.attachments, isEmpty);
+
+    final reloaded =
+        await HanassikStore.load(maxTotalStorageBytes: tightBudget);
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs.length, store.runs.length);
+  });
 }
 
 class _SpySharedPreferences implements SharedPreferences {

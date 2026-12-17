@@ -68,24 +68,32 @@ class MainActivity : FlutterActivity() {
         if (depth >= MAX_CLEANUP_DEPTH) {
             return
         }
-        val currentCanonical = current.canonicalFile
+        val currentCanonical = try {
+            current.canonicalFile
+        } catch (_: Exception) {
+            return
+        }
         if (currentCanonical.path != current.path) {
             return
         }
         val children = current.listFiles() ?: return
         for (child in children) {
-            val expectedPath = File(currentCanonical, child.name).path
-            val canonicalChild = child.canonicalFile
-            if (canonicalChild.path != expectedPath) {
+            try {
+                val expectedPath = File(currentCanonical, child.name).path
+                val canonicalChild = child.canonicalFile
+                if (canonicalChild.path != expectedPath) {
+                    continue
+                }
+                if (!isWithinDirectory(root, canonicalChild)) {
+                    continue
+                }
+                if (canonicalChild.isDirectory) {
+                    deleteChildrenWithinRoot(root, canonicalChild, depth + 1)
+                }
+                canonicalChild.delete()
+            } catch (_: Exception) {
                 continue
             }
-            if (!isWithinDirectory(root, canonicalChild)) {
-                continue
-            }
-            if (child.isDirectory) {
-                deleteChildrenWithinRoot(root, canonicalChild, depth + 1)
-            }
-            child.delete()
         }
     }
 

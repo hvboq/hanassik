@@ -623,7 +623,6 @@ class HanassikStore extends ChangeNotifier {
       loadedTemplates.add(template.value);
     }
 
-    var encoded = _encodeTemplates(loadedTemplates);
     final maxAllowedTemplatesBytes = min(
       maxTemplatesWriteBytes,
       max(2, maxTotalStorageBytes - 2),
@@ -635,15 +634,39 @@ class HanassikStore extends ChangeNotifier {
     )) {
       recovered = true;
     }
+    final templateChars = <int>[];
+    final templateBytes = <int>[];
+    var totalChars = 2;
+    var totalBytes = 2;
+    for (final template in loadedTemplates) {
+      final itemEncoded = jsonEncode(template.toJson());
+      final chars = itemEncoded.length;
+      final bytes = utf8ByteLength(itemEncoded);
+      final comma = templateChars.isNotEmpty ? 1 : 0;
+      templateChars.add(chars);
+      templateBytes.add(bytes);
+      totalChars += chars + comma;
+      totalBytes += bytes + comma;
+    }
+    while (loadedTemplates.isNotEmpty &&
+        (totalChars > maxTemplatesStorageLength ||
+            totalBytes > maxAllowedTemplatesBytes)) {
+      loadedTemplates.removeLast();
+      final removedChars = templateChars.removeLast();
+      final removedBytes = templateBytes.removeLast();
+      final comma = templateChars.isNotEmpty ? 1 : 0;
+      totalChars -= removedChars + comma;
+      totalBytes -= removedBytes + comma;
+      recovered = true;
+    }
     while (loadedTemplates.isNotEmpty &&
         !_fitsSingleKeyWriteLimit(
-          encoded,
+          _encodeTemplates(loadedTemplates),
           maxChars: maxTemplatesStorageLength,
           maxBytes: maxAllowedTemplatesBytes,
         )) {
       loadedTemplates.removeLast();
       recovered = true;
-      encoded = _encodeTemplates(loadedTemplates);
     }
 
     templates
@@ -709,19 +732,25 @@ class HanassikStore extends ChangeNotifier {
     )) {
       recovered = true;
     }
-    var encoded = _encodeRuns(loadedRuns);
-    if (!_fitsSingleKeyWriteLimit(
-      encoded,
-      maxChars: maxRunsStorageLength,
-      maxBytes: maxAllowedRunsBytes,
-    )) {
+    final runChars = <int>[];
+    final runBytes = <int>[];
+    var totalChars = 2;
+    var totalBytes = 2;
+    for (final run in loadedRuns) {
+      final itemEncoded = jsonEncode(run.toJson());
+      final chars = itemEncoded.length;
+      final bytes = utf8ByteLength(itemEncoded);
+      final comma = runChars.isNotEmpty ? 1 : 0;
+      runChars.add(chars);
+      runBytes.add(bytes);
+      totalChars += chars + comma;
+      totalBytes += bytes + comma;
+    }
+    if (totalChars > maxRunsStorageLength || totalBytes > maxAllowedRunsBytes) {
       recovered = true;
       for (var i = loadedRuns.length - 1; i >= 0; i--) {
-        if (_fitsSingleKeyWriteLimit(
-          encoded,
-          maxChars: maxRunsStorageLength,
-          maxBytes: maxAllowedRunsBytes,
-        )) {
+        if (totalChars <= maxRunsStorageLength &&
+            totalBytes <= maxAllowedRunsBytes) {
           break;
         }
         final current = loadedRuns[i];
@@ -731,27 +760,48 @@ class HanassikStore extends ChangeNotifier {
         final remainingAttachments = List<WorkAttachment>.from(
           current.attachments,
         );
-        while (remainingAttachments.isNotEmpty) {
+        final attachmentChars = <int>[];
+        final attachmentBytes = <int>[];
+        for (final attachment in remainingAttachments) {
+          final attEncoded = jsonEncode(attachment.toJson());
+          attachmentChars.add(attEncoded.length);
+          attachmentBytes.add(utf8ByteLength(attEncoded));
+        }
+        var changed = false;
+        while (remainingAttachments.isNotEmpty &&
+            (totalChars > maxRunsStorageLength ||
+                totalBytes > maxAllowedRunsBytes)) {
           remainingAttachments.removeLast();
+          final removedChars = attachmentChars.removeLast();
+          final removedBytes = attachmentBytes.removeLast();
+          final comma = remainingAttachments.isNotEmpty ? 1 : 0;
+          runChars[i] -= removedChars + comma;
+          runBytes[i] -= removedBytes + comma;
+          totalChars -= removedChars + comma;
+          totalBytes -= removedBytes + comma;
+          changed = true;
+        }
+        if (changed) {
           loadedRuns[i] = current.copyWith(attachments: remainingAttachments);
-          encoded = _encodeRuns(loadedRuns);
-          if (_fitsSingleKeyWriteLimit(
-            encoded,
-            maxChars: maxRunsStorageLength,
-            maxBytes: maxAllowedRunsBytes,
-          )) {
-            break;
-          }
         }
       }
       while (loadedRuns.isNotEmpty &&
+          (totalChars > maxRunsStorageLength ||
+              totalBytes > maxAllowedRunsBytes)) {
+        loadedRuns.removeLast();
+        final removedChars = runChars.removeLast();
+        final removedBytes = runBytes.removeLast();
+        final comma = runChars.isNotEmpty ? 1 : 0;
+        totalChars -= removedChars + comma;
+        totalBytes -= removedBytes + comma;
+      }
+      while (loadedRuns.isNotEmpty &&
           !_fitsSingleKeyWriteLimit(
-            encoded,
+            _encodeRuns(loadedRuns),
             maxChars: maxRunsStorageLength,
             maxBytes: maxAllowedRunsBytes,
           )) {
         loadedRuns.removeLast();
-        encoded = _encodeRuns(loadedRuns);
       }
     }
 

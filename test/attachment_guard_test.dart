@@ -241,6 +241,7 @@ void main() {
       }
 
       expect(clearTemporaryDirectoryWithinRoot(symlinkedRoot.path), 0);
+      expect(clearTemporaryDirectoryWithinRoot('${symlinkedRoot.path}/'), 0);
       expect(
         deleteTemporaryFileWithinRoot(
           symlinkedRoot.path,
@@ -248,7 +249,26 @@ void main() {
         ),
         isFalse,
       );
+      expect(
+        deleteTemporaryFileWithinRoot(
+          '${symlinkedRoot.path}/',
+          '${symlinkedRoot.path}/keep.txt',
+        ),
+        isFalse,
+      );
       expect(victimFile.existsSync(), isTrue);
+    });
+
+    test('resolves non-existent paths under filesystem root cleanly', () {
+      const missingRoot = '/hanassik_missing_root_boundary_test';
+      expect(
+        isFilePathWithinDirectory(missingRoot, '$missingRoot/file.txt'),
+        isTrue,
+      );
+      expect(
+        isFilePathWithinDirectory(missingRoot, '${missingRoot}_evil/file.txt'),
+        isFalse,
+      );
     });
 
     test('fails closed on symlink cycles without throwing', () {
@@ -263,6 +283,29 @@ void main() {
 
       expect(
         isFilePathWithinDirectory(pickerDir.path, '${linkA.path}/file.txt'),
+        isFalse,
+      );
+
+      final normalFile = File('${pickerDir.path}/normal.txt')
+        ..writeAsStringSync('temp');
+      expect(clearTemporaryDirectoryWithinRoot(pickerDir.path), 1);
+      expect(normalFile.existsSync(), isFalse);
+    });
+
+    test('fails closed on symlinks targeting UNC paths', () {
+      final uncLink = Link('${pickerDir.path}/unc_link');
+      try {
+        uncLink.createSync('//evil.example/share/secret.txt');
+      } on FileSystemException {
+        return;
+      }
+
+      expect(
+        isFilePathWithinDirectory(pickerDir.path, uncLink.path),
+        isFalse,
+      );
+      expect(
+        isFilePathWithinDirectory(pickerDir.path, '${uncLink.path}/nested.txt'),
         isFalse,
       );
     });
@@ -303,6 +346,32 @@ void main() {
       expect(
         sanitizeAttachmentFileName('a😀b', maxLength: 2),
         'a',
+      );
+    });
+
+    test('handles UTF-16 surrogates, dot truncation, and non-positive limits',
+        () {
+      expect(sanitizeAttachmentFileName('abc.txt', maxLength: 0), isNull);
+      expect(sanitizeAttachmentFileName('abc.txt', maxLength: -3), isNull);
+
+      final emojiBoundary = sanitizeAttachmentFileName(
+        '${'a' * 119}😀.png',
+        maxLength: 120,
+      );
+      expect(emojiBoundary, 'a' * 119);
+      expect(sanitizeAttachmentFileName('😀', maxLength: 1), isNull);
+
+      expect(
+        sanitizeAttachmentFileName('${'a' * 119} x.png', maxLength: 120),
+        'a' * 119,
+      );
+      expect(
+        sanitizeAttachmentFileName('..${' ' * 118}x.txt', maxLength: 120),
+        isNull,
+      );
+      expect(
+        sanitizeAttachmentFileName('.${' ' * 119}x.txt', maxLength: 120),
+        isNull,
       );
     });
   });
