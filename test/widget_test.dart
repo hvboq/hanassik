@@ -114,10 +114,12 @@ class TestFilePicker extends FilePickerPlatform {
   TestFilePicker({
     this.filesToReturn = const [],
     this.errorToThrow,
+    this.onPick,
   });
 
   List<PlatformFile> filesToReturn;
   Object? errorToThrow;
+  final Future<List<PlatformFile>> Function()? onPick;
   int clearTemporaryFilesCount = 0;
   int pickFilesCallCount = 0;
 
@@ -138,6 +140,9 @@ class TestFilePicker extends FilePickerPlatform {
     WebOptions webOptions = const WebOptions(),
   }) async {
     pickFilesCallCount++;
+    if (onPick != null) {
+      return onPick!();
+    }
     final error = errorToThrow;
     if (error != null) {
       throw error;
@@ -947,5 +952,211 @@ void main() {
 
     expect(find.text('긴 체크리스트'), findsOneWidget);
     expect(find.text('1. 마지막 단계'), findsOneWidget);
+  });
+
+  testWidgets(
+      'dismissing template or run sheets during async save does not pop home screen',
+      (tester) async {
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.addTemplate('기본 템플릿', ['단계 1']);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '지연 저장 템플릿',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 1'),
+      '단계 1',
+    );
+
+    final templateWrite = Completer<bool>();
+    prefs.writeCompleter = templateWrite;
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pump();
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pump(const Duration(milliseconds: 50));
+    templateWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('하나씩'), findsOneWidget);
+
+    prefs.writeCompleter = null;
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작').first);
+    await tester.pumpAndSettle();
+
+    final runWrite = Completer<bool>();
+    prefs.writeCompleter = runWrite;
+    await tester.tap(find.text('시작'));
+    await tester.pump();
+
+    tester.state<NavigatorState>(find.byType(Navigator)).pop();
+    await tester.pump(const Duration(milliseconds: 50));
+    runWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('하나씩'), findsOneWidget);
+  });
+
+  testWidgets(
+      'skips unreadable attachment stream without aborting remaining valid files',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '첨부 업무', steps: ['1']));
+
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = TestFilePicker(
+      filesToReturn: [
+        _FakePlatformFile(
+          name: 'broken.txt',
+          syncLength: 3,
+          streamBuilder: () => Stream<Uint8List>.error(
+            const FileSystemException('unreadable'),
+          ),
+        ),
+        _FakePlatformFile(
+          name: 'good.txt',
+          syncLength: 3,
+          streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+        ),
+      ],
+    );
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('good.txt'), findsOneWidget);
+    expect(find.text('broken.txt'), findsNothing);
+    expect(find.text('첨부파일 1개를 추가하고 1개는 제외했습니다.'), findsOneWidget);
+  });
+
+  testWidgets(
+      'guards duplicate attach taps, reports save errors accurately, and ignores duplicate delete taps',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '첨부 업무', steps: ['1']));
+
+    final pickCompleter = Completer<List<PlatformFile>>();
+    final picker = TestFilePicker(onPick: () => pickCompleter.future);
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('첨부'));
+    await tester.pump();
+    await tester.tap(find.text('첨부'));
+    await tester.pump();
+
+    pickCompleter.complete(const []);
+    await tester.pumpAndSettle();
+    expect(picker.pickFilesCallCount, 1);
+
+    prefs.failWrites = true;
+    FilePickerPlatform.instance = TestFilePicker(
+      filesToReturn: [
+        _FakePlatformFile(
+          name: 'ok.txt',
+          syncLength: 3,
+          streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+        ),
+      ],
+    );
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+    expect(find.text('첨부파일을 저장하지 못했습니다.'), findsOneWidget);
+
+    prefs.failWrites = false;
+    await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'att-del',
+        name: 'delete-me.txt',
+        dataBase64: base64Encode([1, 2, 3]),
+      ),
+    ]);
+    await tester.pumpAndSettle();
+
+    final deleteWrite = Completer<bool>();
+    prefs.writeCompleter = deleteWrite;
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('첨부파일 삭제'));
+    await tester.pump();
+
+    deleteWrite.complete(true);
+    await tester.pumpAndSettle();
+
+    expect(find.text('delete-me.txt'), findsNothing);
+    expect(find.text('첨부파일을 삭제하지 못했습니다.'), findsNothing);
+  });
+
+  testWidgets('renders empty state without layout overflow on short viewports',
+      (tester) async {
+    tester.view.physicalSize = const Size(640, 260);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('진행 중인 업무가 없습니다'), findsOneWidget);
   });
 }

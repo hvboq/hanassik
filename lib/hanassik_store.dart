@@ -564,9 +564,6 @@ class HanassikStore extends ChangeNotifier {
 
     var recovered = false;
 
-    final id = _normalizeId(json['id'], seenIds);
-    recovered = recovered || id.recovered;
-
     final templateTitle = _normalizeRequiredText(
       json['templateTitle'],
       maxTitleLength,
@@ -634,6 +631,9 @@ class HanassikStore extends ChangeNotifier {
     if (steps.isEmpty) {
       return null;
     }
+
+    final id = _normalizeId(json['id'], seenIds);
+    recovered = recovered || id.recovered;
 
     if (checkedSource.length > rawSteps.length) {
       recovered = true;
@@ -767,16 +767,15 @@ class HanassikStore extends ChangeNotifier {
         continue;
       }
 
-      final attachment = _normalizeAttachment(
-        WorkAttachment.fromJson(json),
-        seenIds,
+      final attachment = _normalizeAttachmentFields(
+        rawId: json['id'],
+        rawName: json['name'],
+        rawDataBase64: json['dataBase64'],
+        rawMimeType: json['mimeType'],
+        seenIds: seenIds,
+        remainingBudget: remainingBudget,
       );
       if (attachment == null) {
-        recovered = true;
-        continue;
-      }
-
-      if (attachment.value.dataBase64.length > remainingBudget) {
         recovered = true;
         continue;
       }
@@ -793,26 +792,47 @@ class HanassikStore extends ChangeNotifier {
     WorkAttachment attachment,
     Set<String> seenIds,
   ) {
+    return _normalizeAttachmentFields(
+      rawId: attachment.id,
+      rawName: attachment.name,
+      rawDataBase64: attachment.dataBase64,
+      rawMimeType: attachment.mimeType,
+      seenIds: seenIds,
+    );
+  }
+
+  static _StorageItem<WorkAttachment>? _normalizeAttachmentFields({
+    required Object? rawId,
+    required Object? rawName,
+    required Object? rawDataBase64,
+    required Object? rawMimeType,
+    required Set<String> seenIds,
+    int? remainingBudget,
+  }) {
+    if (rawName is! String || rawDataBase64 is! String) {
+      return null;
+    }
+
     var recovered = false;
 
-    final id = _normalizeId(attachment.id, seenIds);
-    recovered = recovered || id.recovered;
-
     final sanitizedName = sanitizeAttachmentFileName(
-      attachment.name,
+      rawName,
       maxLength: maxAttachmentNameLength,
     );
     if (sanitizedName == null) {
       return null;
     }
-    recovered = recovered || sanitizedName != attachment.name;
+    recovered = recovered || sanitizedName != rawName;
 
-    final dataBase64 = attachment.dataBase64.trim();
+    final dataBase64 = rawDataBase64.trim();
     if (dataBase64.isEmpty ||
         dataBase64.length > encodedBase64Length(maxAttachmentBytes)) {
       return null;
     }
-    recovered = recovered || dataBase64 != attachment.dataBase64;
+    if (remainingBudget != null && dataBase64.length > remainingBudget) {
+      return null;
+    }
+    recovered = recovered || dataBase64 != rawDataBase64;
 
     try {
       final bytes = base64Decode(dataBase64);
@@ -823,20 +843,24 @@ class HanassikStore extends ChangeNotifier {
       return null;
     }
 
-    final trimmedMimeType = attachment.mimeType?.trim();
-    final normalizedMimeType =
-        trimmedMimeType == null || trimmedMimeType.isEmpty
-            ? null
-            : trimmedMimeType;
-    recovered = recovered || normalizedMimeType != attachment.mimeType;
+    String? normalizedMimeType;
+    if (rawMimeType is String) {
+      final trimmedMimeType = rawMimeType.trim();
+      normalizedMimeType = trimmedMimeType.isEmpty ? null : trimmedMimeType;
+      recovered = recovered || normalizedMimeType != rawMimeType;
+    } else if (rawMimeType != null) {
+      recovered = true;
+    }
+
+    final id = _normalizeId(rawId, seenIds);
+    recovered = recovered || id.recovered;
 
     return _StorageItem(
-      attachment.copyWith(
+      WorkAttachment(
         id: id.value,
         name: sanitizedName,
         dataBase64: dataBase64,
         mimeType: normalizedMimeType,
-        clearMimeType: normalizedMimeType == null,
       ),
       recovered,
     );

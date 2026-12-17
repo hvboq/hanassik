@@ -722,6 +722,117 @@ void main() {
     final reloaded = await HanassikStore.load();
     expect(reloaded.recoveredFromStorage, isFalse);
   });
+
+  test(
+      'addAttachments rejects truncated dot names and preserves UTF-16 safety across reloads',
+      () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '첨부', steps: ['확인']),
+    );
+
+    final rejected = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'dot-space',
+        name: '..${' ' * (HanassikStore.maxAttachmentNameLength - 2)}x.txt',
+        dataBase64: base64Encode([1, 2, 3]),
+      ),
+    ]);
+    expect(rejected, isFalse);
+
+    final saved = await store.addAttachments(store.runs.single.id, [
+      WorkAttachment(
+        id: 'emoji-name',
+        name: '${'a' * (HanassikStore.maxAttachmentNameLength - 1)}😀.png',
+        dataBase64: base64Encode([4, 5, 6]),
+      ),
+    ]);
+    expect(saved, isTrue);
+
+    final storedName = store.runs.single.attachments.single.name;
+    final lastUnit = storedName.codeUnitAt(storedName.length - 1);
+    expect(lastUnit >= 0xD800 && lastUnit <= 0xDBFF, isFalse);
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs.single.attachments.single.name, storedName);
+  });
+
+  test('load does not let invalid runs or attachments pollute valid IDs',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'run-1',
+          'templateTitle': '',
+          'steps': [],
+        },
+        {
+          'id': 'run-1',
+          'title': '정상 업무',
+          'templateTitle': '정상 업무',
+          'note': '',
+          'steps': ['단계'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'att-1',
+              'name': 'broken.bin',
+              'dataBase64': 'not-valid-base64!!!',
+            },
+            {
+              'id': 'att-1',
+              'name': 'valid.txt',
+              'dataBase64': base64Encode([1, 2, 3]),
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs.single.id, 'run-1');
+    expect(store.runs.single.attachments.single.id, 'att-1');
+  });
+
+  test('load flags wrong-typed attachment mimeType as recovered and cleans it',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'run-1',
+          'title': '업무',
+          'templateTitle': '업무',
+          'note': '',
+          'steps': ['단계'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'att-1',
+              'name': 'valid.txt',
+              'dataBase64': base64Encode([1, 2, 3]),
+              'mimeType': 12345,
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.runs.single.attachments.single.mimeType, isNull);
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+  });
 }
 
 String _repeat(String value, int count) {

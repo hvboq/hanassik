@@ -125,6 +125,10 @@ int clearTemporaryDirectoryWithinRoot(String rootPath) {
 
 /// Extracts a safe display filename without path separators or control chars.
 String? sanitizeAttachmentFileName(String rawName, {int maxLength = 120}) {
+  if (maxLength <= 0) {
+    return null;
+  }
+
   final stripped = rawName.replaceAll(_controlChars, '').trim();
   if (stripped.isEmpty) {
     return null;
@@ -139,15 +143,28 @@ String? sanitizeAttachmentFileName(String rawName, {int maxLength = 120}) {
     return null;
   }
 
-  final baseName = segments.last;
+  var baseName = segments.last;
+  if (baseName.length > maxLength) {
+    baseName = _truncateUtf16Safe(baseName, maxLength).trimRight();
+  }
   if (baseName.isEmpty || baseName == '.' || baseName == '..') {
     return null;
   }
-
-  if (baseName.length > maxLength) {
-    return baseName.substring(0, maxLength);
-  }
   return baseName;
+}
+
+String _truncateUtf16Safe(String value, int maxLength) {
+  if (value.length <= maxLength) {
+    return value;
+  }
+  var end = maxLength;
+  if (end > 0) {
+    final lastUnit = value.codeUnitAt(end - 1);
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+      end--;
+    }
+  }
+  return value.substring(0, end);
 }
 
 /// Reads at most [maxBytes] from [stream], cancelling immediately on overflow.
