@@ -5,19 +5,33 @@ allprojects {
     }
 }
 
-rootProject.buildDir = "../build"
+def newBuildDir = rootProject.layout.buildDirectory.dir("../../build").get()
+rootProject.layout.buildDirectory.value(newBuildDir)
+
 subprojects {
-    project.buildDir = "${rootProject.buildDir}/${project.name}"
+    def newSubprojectBuildDir = newBuildDir.dir(project.name)
+    project.layout.buildDirectory.value(newSubprojectBuildDir)
 }
 subprojects {
     project.evaluationDependsOn(":app")
     if (project.name == "file_picker") {
-        project.beforeEvaluate {
-            project.ext.flutter = [compileSdkVersion: project(":app").android.compileSdk]
+        def builtInKotlin = (providers.gradleProperty("android.builtInKotlin").orNull ?: "true").toBoolean()
+        if (!builtInKotlin) {
+            project.plugins.withId("com.android.library") {
+                if (!project.plugins.hasPlugin("org.jetbrains.kotlin.android") &&
+                        !project.plugins.hasPlugin("kotlin-android")) {
+                    project.plugins.apply("org.jetbrains.kotlin.android")
+                }
+                project.plugins.withId("org.jetbrains.kotlin.android") {
+                    def jvmTargetClass = project.plugins.getPlugin("org.jetbrains.kotlin.android")
+                            .class.classLoader.loadClass("org.jetbrains.kotlin.gradle.dsl.JvmTarget")
+                    project.extensions.getByName("kotlin").compilerOptions.jvmTarget.set(jvmTargetClass.JVM_17)
+                }
+            }
         }
     }
 }
 
 tasks.register("clean", Delete) {
-    delete rootProject.buildDir
+    delete rootProject.layout.buildDirectory
 }

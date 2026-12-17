@@ -1,27 +1,36 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:file_picker/src/platform/file_picker_platform_interface.dart';
+import 'package:flutter/foundation.dart';
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hanassik/attachment_guard.dart';
 import 'package:hanassik/hanassik_store.dart';
-import 'package:hanassik/main.dart';
 import 'package:hanassik/home_screen.dart';
+import 'package:hanassik/main.dart';
 import 'package:hanassik/models.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+const _oneByOnePngBase64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 class TestFilePicker extends FilePickerPlatform {
   TestFilePicker([
     this.files,
     this.pickFilesError,
     this.clearTemporaryFilesError,
+    this.returnNull = false,
   ]);
 
   final List<PlatformFile>? files;
   final Object? pickFilesError;
   final Object? clearTemporaryFilesError;
+  final bool returnNull;
   bool? requestedStream;
   bool? requestedMultiple;
   int clearTemporaryFilesCount = 0;
@@ -45,6 +54,9 @@ class TestFilePicker extends FilePickerPlatform {
     requestedMultiple = allowMultiple;
     if (pickFilesError != null) {
       throw pickFilesError!;
+    }
+    if (returnNull) {
+      return null;
     }
     return FilePickerResult(
       files ??
@@ -160,6 +172,48 @@ void main() {
     expect(find.text('sample.txt'), findsNothing);
   });
 
+  testWidgets('clears temporary files on cancelled and failing picks',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final previous = FilePickerPlatform.instance;
+    final cancelledPicker = TestFilePicker(null, null, null, true);
+    FilePickerPlatform.instance = cancelledPicker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const HanassikApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, '템플릿'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('이 템플릿으로 시작'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('시작'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
+
+      expect(cancelledPicker.clearTemporaryFilesCount, 1);
+
+      final failingPicker = TestFilePicker(
+        null,
+        StateError('picker failed'),
+      );
+      FilePickerPlatform.instance = failingPicker;
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
+
+      expect(failingPicker.clearTemporaryFilesCount, 1);
+      expect(find.text('첨부파일을 선택하지 못했습니다.'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
   testWidgets(
       'rejects oversized streams, image dimension bombs, and spoofed image extensions',
       (tester) async {
@@ -272,8 +326,7 @@ void main() {
             id: 'image',
             name: 'photo.png',
             mimeType: 'image/png',
-            dataBase64:
-                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+            dataBase64: _oneByOnePngBase64,
           ),
           onRemove: () async => removed = true,
         ),
@@ -320,6 +373,129 @@ void main() {
     expect(find.byIcon(Icons.image_outlined), findsOneWidget);
     await tester.tap(find.byTooltip('첨부파일 삭제'));
     expect(removed, isTrue);
+  });
+
+  testWidgets(
+      'rejects sibling-prefix escape paths, oversized files, and cleans picker cache only',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final tempCache = Directory.systemTemp.createTempSync('hanassik_cache_');
+    final pickerDir = Directory('${tempCache.path}/file_picker/1234')
+      ..createSync(recursive: true);
+    final siblingDir = Directory('${tempCache.path}/file_picker_evil')
+      ..createSync(recursive: true);
+    final validFile = File('${pickerDir.path}/ok.png')
+      ..writeAsBytesSync(base64Decode(_oneByOnePngBase64));
+    final escapedFile = File('${siblingDir.path}/evil.txt')
+      ..writeAsStringSync('escaped');
+    final oversizedFile = File('${pickerDir.path}/huge.bin')
+      ..writeAsBytesSync([1, 2, 3]);
+    addTearDown(() {
+      if (tempCache.existsSync()) {
+        tempCache.deleteSync(recursive: true);
+      }
+    });
+
+    var escapedStreamOpened = false;
+    var oversizedStreamOpened = false;
+    var nativeClearCount = 0;
+
+    PickerCacheBridge.appCacheDirOverride = () async => tempCache.path;
+    PickerCacheBridge.pickerCacheDirOverride =
+        () async => '${tempCache.path}/file_picker';
+    PickerCacheBridge.clearPickerCacheOverride = () async {
+      nativeClearCount++;
+      clearTemporaryDirectoryWithinRoot('${tempCache.path}/file_picker');
+      return true;
+    };
+    addTearDown(() {
+      PickerCacheBridge.appCacheDirOverride = null;
+      PickerCacheBridge.pickerCacheDirOverride = null;
+      PickerCacheBridge.clearPickerCacheOverride = null;
+    });
+
+    final previous = FilePickerPlatform.instance;
+    final picker = TestFilePicker([
+      PlatformFile(
+        name: '../../file_picker_evil/evil.txt',
+        path: escapedFile.path,
+        size: 7,
+        readStream: Stream<List<int>>.multi((controller) {
+          escapedStreamOpened = true;
+          controller.add([1, 2, 3]);
+          controller.close();
+        }),
+      ),
+      PlatformFile(
+        name: 'huge.bin',
+        path: oversizedFile.path,
+        size: HanassikStore.maxAttachmentBytes + 1,
+        readStream: Stream<List<int>>.multi((controller) {
+          oversizedStreamOpened = true;
+          controller.add([1]);
+          controller.close();
+        }),
+      ),
+      PlatformFile(
+        name: 'ok.png',
+        path: validFile.path,
+        size: validFile.lengthSync(),
+        readStream: Stream.value(base64Decode(_oneByOnePngBase64)),
+      ),
+    ]);
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(const HanassikApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(Tab, '템플릿'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('이 템플릿으로 시작'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('시작'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      await tester.pumpAndSettle();
+      for (var attempt = 0;
+          attempt < 20 && find.byType(RawImage).evaluate().isEmpty;
+          attempt++) {
+        await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        });
+        await tester.pump();
+      }
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+
+    expect(escapedStreamOpened, isFalse);
+    expect(oversizedStreamOpened, isFalse);
+    expect(picker.clearTemporaryFilesCount, 1);
+    expect(nativeClearCount, 1);
+    expect(validFile.existsSync(), isFalse);
+    expect(oversizedFile.existsSync(), isFalse);
+    // Out-of-boundary sibling cache files outside file_picker must remain untouched.
+    expect(escapedFile.existsSync(), isTrue);
+    expect(find.text('ok.png'), findsOneWidget);
+    expect(find.text('evil.txt'), findsNothing);
+    expect(find.text('huge.bin'), findsNothing);
+    expect(find.text('첨부파일 1개를 추가하고 2개는 제외했습니다.'), findsOneWidget);
+    final preview = tester.widget<RawImage>(find.byType(RawImage));
+    expect(preview.image, isNotNull);
+    expect(
+      preview.image!.width,
+      lessThanOrEqualTo(HanassikStore.maxPreviewWidth),
+    );
+    expect(
+      preview.image!.height,
+      lessThanOrEqualTo(HanassikStore.maxPreviewHeight),
+    );
   });
 
   testWidgets('starts a checklist run from a saved template', (tester) async {

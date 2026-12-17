@@ -120,6 +120,10 @@ class HanassikStore extends ChangeNotifier {
 
   static final RegExp _dotOnlyName = RegExp(r'^\.+$');
 
+  static int encodedBase64Length(int byteLength) => 4 * ((byteLength + 2) ~/ 3);
+
+  static String createAttachmentId() => _newId();
+
   HanassikStore(
     this._preferences, {
     int? maxTotalStorageBytes,
@@ -140,6 +144,22 @@ class HanassikStore extends ChangeNotifier {
       return platformDefault;
     }
     return override < platformDefault ? override : platformDefault;
+  }
+
+  int get totalAttachmentEncodedBytes => runs.fold<int>(
+        0,
+        (total, run) =>
+            total +
+            run.attachments.fold<int>(
+              0,
+              (sum, attachment) => sum + attachment.dataBase64.length,
+            ),
+      );
+
+  int get remainingAttachmentEncodedBytes {
+    final remaining =
+        maxTotalAttachmentEncodedBytes - totalAttachmentEncodedBytes;
+    return remaining > 0 ? remaining : 0;
   }
 
   static Future<HanassikStore> load({int? maxTotalStorageBytes}) async {
@@ -453,15 +473,7 @@ class HanassikStore extends ChangeNotifier {
         return false;
       }
 
-      final existingBytes = runs.fold<int>(
-        0,
-        (total, run) =>
-            total +
-            run.attachments.fold<int>(
-              0,
-              (sum, attachment) => sum + attachment.dataBase64.length,
-            ),
-      );
+      final existingBytes = totalAttachmentEncodedBytes;
       final newBytes = normalizedAttachments.fold<int>(
         0,
         (total, attachment) => total + attachment.dataBase64.length,
@@ -658,9 +670,9 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var recovered = false;
+    var remainingEncodedBytes = maxTotalAttachmentEncodedBytes;
     final loadedRuns = <WorkRun>[];
     final seenIds = <String>{};
-    var totalAttachmentEncodedBytes = 0;
     final scanLimit = decoded.length > maxDecodedListItems
         ? maxDecodedListItems
         : decoded.length;
@@ -672,30 +684,20 @@ class HanassikStore extends ChangeNotifier {
         recovered = true;
         break;
       }
-      final run = _runFromStorage(decoded[index], seenIds);
+      final run = _runFromStorage(
+        decoded[index],
+        seenIds,
+        remainingEncodedBytes,
+      );
       if (run == null) {
         recovered = true;
         continue;
       }
-      var runValue = run.value;
       recovered = recovered || run.recovered;
-      if (runValue.attachments.isNotEmpty) {
-        final boundedAttachments = <WorkAttachment>[];
-        for (final attachment in runValue.attachments) {
-          final nextTotal =
-              totalAttachmentEncodedBytes + attachment.dataBase64.length;
-          if (nextTotal > maxTotalAttachmentEncodedBytes) {
-            recovered = true;
-            continue;
-          }
-          totalAttachmentEncodedBytes = nextTotal;
-          boundedAttachments.add(attachment);
-        }
-        if (boundedAttachments.length != runValue.attachments.length) {
-          runValue = runValue.copyWith(attachments: boundedAttachments);
-        }
+      for (final attachment in run.value.attachments) {
+        remainingEncodedBytes -= attachment.dataBase64.length;
       }
-      loadedRuns.add(runValue);
+      loadedRuns.add(run.value);
     }
 
     final remainingTotalBytes = max(0, maxTotalStorageBytes - reservedBytes);
@@ -993,6 +995,7 @@ class HanassikStore extends ChangeNotifier {
   static _StorageItem<WorkRun>? _runFromStorage(
     Object? item,
     Set<String> seenIds,
+    int remainingEncodedBytes,
   ) {
     final json = _asStringKeyedMap(item);
     if (json == null) {
@@ -1096,7 +1099,10 @@ class HanassikStore extends ChangeNotifier {
       recovered = true;
     }
 
-    final attachments = _normalizeAttachments(json['attachments']);
+    final attachments = _normalizeAttachments(
+      json['attachments'],
+      remainingEncodedBytes,
+    );
     recovered = recovered || attachments.recovered;
 
     final id = _normalizeId(json['id'], seenIds);
@@ -1192,7 +1198,10 @@ class HanassikStore extends ChangeNotifier {
     return _StorageList(steps, recovered);
   }
 
-  static _StorageList<WorkAttachment> _normalizeAttachments(Object? raw) {
+  static _StorageList<WorkAttachment> _normalizeAttachments(
+    Object? raw,
+    int remainingEncodedBytes,
+  ) {
     if (raw == null) {
       return const _StorageList(<WorkAttachment>[], false);
     }
@@ -1201,6 +1210,7 @@ class HanassikStore extends ChangeNotifier {
     }
 
     var recovered = false;
+    var remainingBudget = remainingEncodedBytes;
     final attachments = <WorkAttachment>[];
     final seenIds = <String>{};
     var totalImagePixels = 0;
@@ -1223,10 +1233,21 @@ class HanassikStore extends ChangeNotifier {
       final hasUnknownKeys =
           json.keys.any((key) => !_attachmentKeys.contains(key));
 
+      final rawDataBase64 = json['dataBase64'];
+      if (rawDataBase64 is! String ||
+          rawDataBase64.length > maxAttachmentEncodedLength + 1024) {
+        recovered = true;
+        continue;
+      }
+      if (rawDataBase64.trim().length > remainingBudget) {
+        recovered = true;
+        continue;
+      }
+
       final attachment = _normalizeAttachmentFields(
         rawId: json['id'],
         rawName: json['name'],
-        rawDataBase64: json['dataBase64'],
+        rawDataBase64: rawDataBase64,
         rawMimeType: json['mimeType'],
         seenIds: seenIds,
         remainingImagePixels: maxImagePixelsPerRun - totalImagePixels,
@@ -1236,6 +1257,12 @@ class HanassikStore extends ChangeNotifier {
         continue;
       }
 
+      if (attachment.value.dataBase64.length > remainingBudget) {
+        recovered = true;
+        continue;
+      }
+
+      remainingBudget -= attachment.value.dataBase64.length;
       totalImagePixels += attachment.imagePixels;
       attachments.add(attachment.value);
       recovered = recovered || attachment.recovered || hasUnknownKeys;
@@ -1912,7 +1939,10 @@ class HanassikStore extends ChangeNotifier {
     );
   }
 
-  static String? sanitizeAttachmentName(String raw) {
+  static String? sanitizeAttachmentName(
+    String raw, {
+    int maxLength = maxAttachmentNameLength,
+  }) {
     final slashIndex = raw.lastIndexOf('/');
     final backslashIndex = raw.lastIndexOf('\\');
     final sepIndex = slashIndex > backslashIndex ? slashIndex : backslashIndex;
@@ -1922,7 +1952,7 @@ class HanassikStore extends ChangeNotifier {
     }
     final limited = _sanitizeBoundedText(
       tail,
-      maxAttachmentNameLength,
+      maxLength,
       allowNewlines: false,
     );
     if (limited.isEmpty || _dotOnlyName.hasMatch(limited)) {

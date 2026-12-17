@@ -1,12 +1,13 @@
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
+import 'attachment_guard.dart';
 import 'hanassik_store.dart';
 import 'models.dart';
 
@@ -398,6 +399,15 @@ class RunsView extends StatelessWidget {
       return;
     }
 
+    var remainingEncodedBudget = store.remainingAttachmentEncodedBytes;
+    if (remainingEncodedBudget <= 0) {
+      _showError(context, '첨부파일을 저장하지 못했습니다.');
+      return;
+    }
+
+    final pickedPaths = <String>[];
+    String? pickerCacheDir;
+
     try {
       final result = await FilePicker.pickFiles(
         allowMultiple: true,
@@ -408,33 +418,62 @@ class RunsView extends StatelessWidget {
         return;
       }
 
+      for (final file in result.files) {
+        final path = file.path;
+        if (path != null && path.isNotEmpty) {
+          pickedPaths.add(path);
+        }
+      }
+
+      if (pickedPaths.isNotEmpty) {
+        pickerCacheDir = await PickerCacheBridge.getPickerCacheDir();
+      }
+
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
       var remainingImagePixels = HanassikStore.maxImagePixelsPerRun -
           HanassikStore.runImagePixelCount(run.attachments);
       for (final file in result.files.take(remainingSlots)) {
-        final sanitizedName = HanassikStore.sanitizeAttachmentName(file.name);
-        if (sanitizedName == null ||
+        final filePath = file.path;
+        if (pickerCacheDir != null &&
+            filePath != null &&
+            filePath.isNotEmpty &&
+            !isFilePathWithinDirectory(pickerCacheDir, filePath)) {
+          skippedCount++;
+          continue;
+        }
+
+        final sanitizedName = sanitizeAttachmentFileName(
+          file.name,
+          maxLength: HanassikStore.maxAttachmentNameLength,
+        );
+        if (sanitizedName == null) {
+          skippedCount++;
+          continue;
+        }
+
+        final maxRawBytesByBudget = (remainingEncodedBudget ~/ 4) * 3;
+        final maxBytesForFile = math.min(
+          HanassikStore.maxAttachmentBytes,
+          maxRawBytesByBudget,
+        );
+        if (maxBytesForFile <= 0 ||
             file.size < 0 ||
-            file.size > HanassikStore.maxAttachmentBytes ||
+            file.size > maxBytesForFile ||
             file.readStream == null) {
           skippedCount++;
           continue;
         }
-        final buffer = BytesBuilder();
-        var tooLarge = false;
-        await for (final chunk in file.readStream!) {
-          if (buffer.length + chunk.length > HanassikStore.maxAttachmentBytes) {
-            tooLarge = true;
-            break;
-          }
-          buffer.add(chunk);
-        }
-        if (tooLarge || buffer.isEmpty) {
+
+        final bytes = await readBoundedStream(
+          file.readStream!,
+          maxBytes: maxBytesForFile,
+        );
+        if (bytes == null) {
           skippedCount++;
           continue;
         }
-        final bytes = buffer.takeBytes();
+
         final inspection = HanassikStore.inspectImageBytes(bytes);
         final String? mimeType;
         if (inspection.isRecognizedImage) {
@@ -444,16 +483,25 @@ class RunsView extends StatelessWidget {
             continue;
           }
           mimeType = inspection.mimeType;
-          remainingImagePixels -= inspection.totalPixels;
         } else {
           mimeType = HanassikStore.detectNonImageMimeType(sanitizedName, bytes);
+        }
+
+        final encoded = base64Encode(bytes);
+        if (encoded.length > remainingEncodedBudget) {
+          skippedCount++;
+          continue;
+        }
+        remainingEncodedBudget -= encoded.length;
+        if (inspection.isRecognizedImage) {
+          remainingImagePixels -= inspection.totalPixels;
         }
 
         attachments.add(
           WorkAttachment(
             id: HanassikStore.newId(),
             name: sanitizedName,
-            dataBase64: base64Encode(bytes),
+            dataBase64: encoded,
             mimeType: mimeType,
           ),
         );
@@ -476,13 +524,56 @@ class RunsView extends StatelessWidget {
           ? '첨부파일 ${attachments.length}개를 추가했습니다.'
           : '첨부파일 ${attachments.length}개를 추가하고 $skippedCount개는 제외했습니다.';
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(message)));
     } on Object {
       if (context.mounted) {
         _showError(context, '첨부파일을 선택하지 못했습니다.');
       }
     } finally {
-      await _clearPickerTemporaryFiles();
+      await _cleanupPickerTemporaryFiles(
+        pickedPaths: pickedPaths,
+        pickerCacheDir: pickerCacheDir,
+      );
+    }
+  }
+
+  Future<void> _cleanupPickerTemporaryFiles({
+    required List<String> pickedPaths,
+    required String? pickerCacheDir,
+  }) async {
+    final shouldClearPlatformCache = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS);
+    if (!shouldClearPlatformCache && pickerCacheDir == null) {
+      return;
+    }
+
+    var platformCleared = false;
+    if (shouldClearPlatformCache) {
+      try {
+        platformCleared = await FilePicker.clearTemporaryFiles() ?? false;
+      } on Object {
+        // Continue with bounded local cleanup below.
+      }
+    }
+
+    if (pickerCacheDir != null) {
+      for (final path in pickedPaths) {
+        deleteTemporaryFileWithinRoot(
+          pickerCacheDir,
+          path,
+          pruneEmptyParentWithinRoot: pickerCacheDir,
+        );
+      }
+    }
+
+    if (pickerCacheDir != null || !platformCleared) {
+      try {
+        await PickerCacheBridge.clearPickerCache();
+      } on Object {
+        // The operating system can still evict the temporary cache.
+      }
     }
   }
 
@@ -775,9 +866,11 @@ class AttachmentTile extends StatefulWidget {
 }
 
 class _AttachmentTileState extends State<AttachmentTile> {
-  static Future<void> _decodeQueue = Future.value();
+  static final List<Future<void> Function()> _pendingDecodes = [];
+  static bool _isDecoding = false;
   ui.Image? _preview;
   int _generation = 0;
+  Future<void> Function()? _queuedDecode;
 
   @override
   void initState() {
@@ -791,19 +884,52 @@ class _AttachmentTileState extends State<AttachmentTile> {
     if (oldWidget.attachment.id != widget.attachment.id ||
         oldWidget.attachment.dataBase64 != widget.attachment.dataBase64 ||
         oldWidget.attachment.mimeType != widget.attachment.mimeType) {
+      _cancelQueuedDecode();
       _preview?.dispose();
       _preview = null;
       _loadPreview();
     }
   }
 
+  void _cancelQueuedDecode() {
+    final queued = _queuedDecode;
+    if (queued != null) {
+      _pendingDecodes.remove(queued);
+      _queuedDecode = null;
+    }
+  }
+
+  static Future<void> _drainDecodeQueue() async {
+    if (_isDecoding) {
+      return;
+    }
+    _isDecoding = true;
+    try {
+      while (_pendingDecodes.isNotEmpty) {
+        final task = _pendingDecodes.removeAt(0);
+        try {
+          await task();
+        } catch (_) {
+          // Keep draining remaining previews if one fails unexpectedly.
+        }
+      }
+    } finally {
+      _isDecoding = false;
+    }
+  }
+
   void _loadPreview() {
+    _cancelQueuedDecode();
     final generation = ++_generation;
     if (!widget.attachment.isImage) {
       return;
     }
     final attachment = widget.attachment;
-    _decodeQueue = _decodeQueue.then((_) async {
+    late final Future<void> Function() task;
+    task = () async {
+      if (_queuedDecode == task) {
+        _queuedDecode = null;
+      }
       if (!mounted || generation != _generation) {
         return;
       }
@@ -863,11 +989,15 @@ class _AttachmentTileState extends State<AttachmentTile> {
         descriptor?.dispose();
         buffer?.dispose();
       }
-    });
+    };
+    _queuedDecode = task;
+    _pendingDecodes.add(task);
+    _drainDecodeQueue();
   }
 
   @override
   void dispose() {
+    _cancelQueuedDecode();
     _generation++;
     _preview?.dispose();
     super.dispose();
@@ -1414,11 +1544,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
           key: _formKey,
           child: ReorderableListView(
             buildDefaultDragHandles: false,
-            onReorder: (oldIndex, newIndex) {
+            onReorderItem: (oldIndex, newIndex) {
               setState(() {
-                if (oldIndex < newIndex) {
-                  newIndex -= 1;
-                }
                 final item = _stepControllers.removeAt(oldIndex);
                 _stepControllers.insert(newIndex, item);
               });
@@ -1732,9 +1859,11 @@ Future<bool> _confirmDelete(
 }
 
 void _showError(BuildContext context, String message) {
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(content: Text(message)),
-  );
+  ScaffoldMessenger.of(context)
+    ..clearSnackBars()
+    ..showSnackBar(
+      SnackBar(content: Text(message)),
+    );
 }
 
 String _formatRunTimes(WorkRun run) {
@@ -1764,5 +1893,12 @@ Future<void> _clearPickerTemporaryFiles() async {
     await FilePicker.clearTemporaryFiles();
   } on Object {
     // The operating system can still evict the temporary cache.
+  }
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await PickerCacheBridge.clearPickerCache();
+    } on Object {
+      // The operating system can still evict the temporary cache.
+    }
   }
 }
