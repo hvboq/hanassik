@@ -15,16 +15,12 @@ def hasReleaseSigning = signingKeys.every { signingProperties[it]?.trim() }
 
 android {
     namespace = "com.hanassik.hanassik"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
-    }
-
-    kotlinOptions {
-        jvmTarget = JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     defaultConfig {
@@ -59,6 +55,12 @@ android {
 gradle.taskGraph.whenReady { graph ->
     if (!hasReleaseSigning && graph.allTasks.any { it.project == project && it.name.matches(/(?i)(assemble|bundle|package).*release.*/) }) {
         throw new GradleException("Release signing requires android/key.properties with storeFile, storePassword, keyAlias, and keyPassword")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
