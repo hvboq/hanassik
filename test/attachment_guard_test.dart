@@ -205,6 +205,66 @@ void main() {
       expect(pickerDir.listSync(), isEmpty);
       expect(siblingFile.existsSync(), isTrue);
     });
+
+    test('rejects symlink or junction traversal with .. segments', () {
+      final evilSub = Directory('${siblingDir.path}/sub')..createSync();
+      File('${siblingDir.path}/secret.txt').writeAsStringSync('secret');
+      final insideVictim = File('${pickerDir.path}/victim.txt')
+        ..writeAsStringSync('keep');
+      final linkPath = '${pickerDir.path}/sublink';
+      if (!_createDirectoryLink(linkPath, evilSub.path)) {
+        return;
+      }
+
+      try {
+        expect(
+          isFilePathWithinDirectory(
+            pickerDir.path,
+            '$linkPath/../secret.txt',
+          ),
+          isFalse,
+        );
+        expect(
+          deleteTemporaryFileWithinRoot(
+            pickerDir.path,
+            '$linkPath/../victim.txt',
+          ),
+          isFalse,
+        );
+        expect(insideVictim.existsSync(), isTrue);
+      } finally {
+        _removeDirectoryLink(linkPath);
+      }
+    });
+
+    test('refuses to clear contents when root path itself is a link', () {
+      final preciousFile = File('${siblingDir.path}/precious.txt')
+        ..writeAsStringSync('keep');
+      final linkedRoot = '${tempBase.path}/linked_picker';
+      if (!_createDirectoryLink(linkedRoot, siblingDir.path)) {
+        return;
+      }
+
+      try {
+        expect(clearTemporaryDirectoryWithinRoot(linkedRoot), 0);
+        expect(clearTemporaryDirectoryWithinRoot('$linkedRoot/'), 0);
+        expect(preciousFile.existsSync(), isTrue);
+      } finally {
+        _removeDirectoryLink(linkedRoot);
+      }
+    });
+
+    test('resolves non-existent paths under filesystem root cleanly', () {
+      const missingRoot = '/hanassik_missing_root_boundary_test';
+      expect(
+        isFilePathWithinDirectory(missingRoot, '$missingRoot/file.txt'),
+        isTrue,
+      );
+      expect(
+        isFilePathWithinDirectory(missingRoot, '${missingRoot}_evil/file.txt'),
+        isFalse,
+      );
+    });
   });
 
   group('sanitizeAttachmentFileName', () {
@@ -230,6 +290,32 @@ void main() {
       expect(sanitizeAttachmentFileName('///'), isNull);
       expect(sanitizeAttachmentFileName('   '), isNull);
       expect(sanitizeAttachmentFileName('abcdef', maxLength: 4), 'abcd');
+    });
+
+    test('handles UTF-16 surrogates, dot truncation, and non-positive limits',
+        () {
+      expect(sanitizeAttachmentFileName('abc.txt', maxLength: 0), isNull);
+      expect(sanitizeAttachmentFileName('abc.txt', maxLength: -3), isNull);
+
+      final emojiBoundary = sanitizeAttachmentFileName(
+        '${'a' * 119}😀.png',
+        maxLength: 120,
+      );
+      expect(emojiBoundary, 'a' * 119);
+      expect(sanitizeAttachmentFileName('😀', maxLength: 1), isNull);
+
+      expect(
+        sanitizeAttachmentFileName('${'a' * 119} x.png', maxLength: 120),
+        'a' * 119,
+      );
+      expect(
+        sanitizeAttachmentFileName('..${' ' * 118}x.txt', maxLength: 120),
+        isNull,
+      );
+      expect(
+        sanitizeAttachmentFileName('.${' ' * 119}x.txt', maxLength: 120),
+        isNull,
+      );
     });
   });
 
@@ -270,4 +356,41 @@ void main() {
       );
     });
   });
+}
+
+bool _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final result = Process.runSync(
+      'cmd',
+      [
+        '/c',
+        'mklink',
+        '/J',
+        linkPath.replaceAll('/', '\\'),
+        targetPath.replaceAll('/', '\\'),
+      ],
+    );
+    return result.exitCode == 0;
+  }
+  try {
+    Link(linkPath).createSync(targetPath);
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+void _removeDirectoryLink(String linkPath) {
+  if (Platform.isWindows) {
+    Process.runSync(
+      'cmd',
+      ['/c', 'rmdir', linkPath.replaceAll('/', '\\')],
+    );
+    return;
+  }
+  try {
+    Link(linkPath).deleteSync();
+  } on FileSystemException {
+    // Ignore if already removed.
+  }
 }

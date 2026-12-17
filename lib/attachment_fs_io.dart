@@ -4,89 +4,138 @@ import 'attachment_guard.dart';
 
 bool get fsIsCaseSensitiveFileSystem => !Platform.isWindows;
 
-String fsResolveCanonicalFileSystemPath(String rawPath) {
-  return _resolveCanonicalPathWithDepth(rawPath, 0);
+final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:/');
+const int _maxSymlinkExpansions = 40;
+
+class _LinkBudget {
+  _LinkBudget(this.remaining);
+
+  int remaining;
 }
 
-String _resolveCanonicalPathWithDepth(String rawPath, int depth) {
-  if (depth > 16 || rawPath.isEmpty || rawPath.contains('\u0000')) {
+({String rootPrefix, String remainder})? _parseAbsolutePath(String rawPath) {
+  if (rawPath.isEmpty || rawPath.contains('\u0000')) {
+    return null;
+  }
+
+  final forwardSlashes = rawPath.replaceAll('\\', '/');
+  if (_windowsDrivePrefix.hasMatch(forwardSlashes)) {
+    return (
+      rootPrefix: '${forwardSlashes[0].toUpperCase()}:/',
+      remainder: forwardSlashes.substring(3),
+    );
+  }
+  if (forwardSlashes.startsWith('/')) {
+    if (forwardSlashes.startsWith('//')) {
+      return null;
+    }
+    return (
+      rootPrefix: '/',
+      remainder: forwardSlashes.substring(1),
+    );
+  }
+  return null;
+}
+
+String fsResolveCanonicalFileSystemPath(String rawPath) {
+  return _resolveCanonicalPath(rawPath, _LinkBudget(_maxSymlinkExpansions));
+}
+
+String _resolveCanonicalPath(String rawPath, _LinkBudget budget) {
+  final parsed = _parseAbsolutePath(rawPath);
+  if (parsed == null) {
     return '';
   }
 
-  final normalized = normalizeCanonicalPath(rawPath);
-  if (normalized.isEmpty) {
-    return '';
-  }
+  var current = parsed.rootPrefix;
+  var missingDepth = 0;
 
-  final trailingSegments = <String>[];
-  var current = normalized;
+  for (final segment in parsed.remainder.split('/')) {
+    if (segment.isEmpty || segment == '.') {
+      continue;
+    }
+    if (segment == '..') {
+      if (missingDepth > 0) {
+        missingDepth--;
+      }
+      current = _parentPath(current) ?? current;
+      continue;
+    }
 
-  while (true) {
-    final type = FileSystemEntity.typeSync(current, followLinks: false);
-    if (type != FileSystemEntityType.notFound) {
-      final resolved = _resolveExistingEntity(current, type, depth);
-      if (resolved.isEmpty) {
+    final candidate = _joinPath(current, segment);
+    if (missingDepth > 0) {
+      missingDepth++;
+      current = candidate;
+      continue;
+    }
+
+    final type = FileSystemEntity.typeSync(candidate, followLinks: false);
+    if (type == FileSystemEntityType.notFound) {
+      missingDepth = 1;
+      current = candidate;
+      continue;
+    }
+
+    if (type == FileSystemEntityType.link) {
+      if (budget.remaining <= 0) {
         return '';
       }
-      if (trailingSegments.isEmpty) {
-        return resolved;
+      budget.remaining--;
+
+      final resolvedLink = _resolveLink(candidate, current, budget);
+      if (resolvedLink.isEmpty) {
+        return '';
       }
-      final combined = [
-        resolved,
-        ...trailingSegments.reversed,
-      ].join('/');
-      return normalizeCanonicalPath(combined);
+      current = resolvedLink;
+      continue;
     }
 
-    final parent = _parentPath(current);
-    if (parent == null || parent == current) {
-      return normalized;
-    }
-
-    final segment = _basename(current);
-    if (segment.isNotEmpty) {
-      trailingSegments.add(segment);
-    }
-    current = parent;
+    current = _resolveNonLinkEntity(candidate, type);
   }
+
+  return current;
 }
 
-String _resolveExistingEntity(
-  String current,
-  FileSystemEntityType type,
-  int depth,
+String _resolveLink(
+  String candidate,
+  String parentDir,
+  _LinkBudget budget,
 ) {
   try {
-    final entity = switch (type) {
-      FileSystemEntityType.directory => Directory(current),
-      FileSystemEntityType.link => Link(current),
-      _ => File(current),
-    };
-    return normalizeCanonicalPath(entity.resolveSymbolicLinksSync());
-  } on FileSystemException {
-    if (type != FileSystemEntityType.link) {
-      return normalizeCanonicalPath(current);
+    final resolved = normalizeCanonicalPath(
+      Link(candidate).resolveSymbolicLinksSync(),
+    );
+    if (resolved.isNotEmpty) {
+      return resolved;
     }
+  } on FileSystemException {
+    // Dangling link or unreadable target; fall back to Link.targetSync().
   }
 
   try {
-    final linkTarget = Link(current).targetSync();
+    final linkTarget = Link(candidate).targetSync();
     if (linkTarget.isEmpty || linkTarget.contains('\u0000')) {
       return '';
     }
-    final resolvedTarget = normalizeCanonicalPath(linkTarget);
-    if (resolvedTarget.isNotEmpty) {
-      return _resolveCanonicalPathWithDepth(resolvedTarget, depth + 1);
-    }
-    final parent = _parentPath(current);
-    if (parent == null) {
-      return '';
-    }
-    final separator = parent.endsWith('/') ? '' : '/';
-    final joined = '$parent$separator$linkTarget';
-    return _resolveCanonicalPathWithDepth(joined, depth + 1);
+    final nextTarget = _parseAbsolutePath(linkTarget) != null
+        ? linkTarget
+        : _joinPath(parentDir, linkTarget);
+    return _resolveCanonicalPath(nextTarget, budget);
   } on FileSystemException {
     return '';
+  }
+}
+
+String _resolveNonLinkEntity(String candidate, FileSystemEntityType type) {
+  try {
+    final entity = switch (type) {
+      FileSystemEntityType.directory => Directory(candidate),
+      _ => File(candidate),
+    };
+    final resolved = normalizeCanonicalPath(entity.resolveSymbolicLinksSync());
+    return resolved.isNotEmpty ? resolved : candidate;
+  } on FileSystemException {
+    return candidate;
   }
 }
 
@@ -104,24 +153,27 @@ bool fsDeleteFileIfWithinDirectory(
     return false;
   }
 
-  final normalizedTarget = normalizeCanonicalPath(targetPath);
-  if (normalizedTarget.isEmpty) {
+  final canonicalTarget = fsResolveCanonicalFileSystemPath(targetPath);
+  if (canonicalTarget.isEmpty) {
     return false;
   }
 
-  final type = FileSystemEntity.typeSync(normalizedTarget, followLinks: false);
-  if (type == FileSystemEntityType.notFound ||
-      type == FileSystemEntityType.link ||
-      type == FileSystemEntityType.directory) {
-    return false;
-  }
-
-  final canonicalTarget = fsResolveCanonicalFileSystemPath(normalizedTarget);
   if (!isPathWithinDirectory(
     canonicalRoot,
     canonicalTarget,
     caseSensitive: fsIsCaseSensitiveFileSystem,
   )) {
+    return false;
+  }
+
+  final rawType = FileSystemEntity.typeSync(targetPath, followLinks: false);
+  if (rawType != FileSystemEntityType.file) {
+    return false;
+  }
+
+  final canonicalType =
+      FileSystemEntity.typeSync(canonicalTarget, followLinks: false);
+  if (canonicalType != FileSystemEntityType.file) {
     return false;
   }
 
@@ -138,7 +190,17 @@ bool fsDeleteFileIfWithinDirectory(
 }
 
 int fsClearDirectoryContentsWithinRoot(String rootPath) {
-  final canonicalRoot = fsResolveCanonicalFileSystemPath(rootPath);
+  if (rootPath.isEmpty || rootPath.contains('\u0000')) {
+    return 0;
+  }
+
+  final trimmedRoot = _stripTrailingSlashes(rootPath);
+  final rootType = FileSystemEntity.typeSync(trimmedRoot, followLinks: false);
+  if (rootType != FileSystemEntityType.directory) {
+    return 0;
+  }
+
+  final canonicalRoot = fsResolveCanonicalFileSystemPath(trimmedRoot);
   if (canonicalRoot.isEmpty) {
     return 0;
   }
@@ -197,7 +259,17 @@ int _deleteChildrenWithinRoot(String canonicalRoot, Directory currentDir) {
 }
 
 void _pruneEmptyParent(String canonicalTarget, String pruneRootPath) {
-  final canonicalPruneRoot = fsResolveCanonicalFileSystemPath(pruneRootPath);
+  if (pruneRootPath.isEmpty || pruneRootPath.contains('\u0000')) {
+    return;
+  }
+
+  final trimmedPruneRoot = _stripTrailingSlashes(pruneRootPath);
+  if (FileSystemEntity.typeSync(trimmedPruneRoot, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return;
+  }
+
+  final canonicalPruneRoot = fsResolveCanonicalFileSystemPath(trimmedPruneRoot);
   if (canonicalPruneRoot.isEmpty) {
     return;
   }
@@ -227,6 +299,23 @@ void _pruneEmptyParent(String canonicalTarget, String pruneRootPath) {
   }
 }
 
+String _joinPath(String base, String segment) {
+  if (base.endsWith('/')) {
+    return '$base$segment';
+  }
+  return '$base/$segment';
+}
+
+String _stripTrailingSlashes(String rawPath) {
+  var result = rawPath;
+  while (result.length > 1 &&
+      (result.endsWith('/') || result.endsWith('\\')) &&
+      !(result.length == 3 && result[1] == ':')) {
+    result = result.substring(0, result.length - 1);
+  }
+  return result;
+}
+
 String? _parentPath(String normalizedPath) {
   if (normalizedPath == '/' ||
       (normalizedPath.length == 3 && normalizedPath.endsWith(':/'))) {
@@ -244,12 +333,4 @@ String? _parentPath(String normalizedPath) {
     return normalizedPath.substring(0, 3);
   }
   return normalizedPath.substring(0, slashIndex);
-}
-
-String _basename(String normalizedPath) {
-  final slashIndex = normalizedPath.lastIndexOf('/');
-  if (slashIndex < 0 || slashIndex == normalizedPath.length - 1) {
-    return '';
-  }
-  return normalizedPath.substring(slashIndex + 1);
 }
