@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hanassik/attachment_fs_io.dart';
 import 'package:hanassik/attachment_guard.dart';
 
 void main() {
@@ -142,7 +143,8 @@ void main() {
       try {
         escapeLink.createSync(siblingFile.path);
         danglingLink.createSync('${siblingDir.path}/missing.txt');
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
         return;
       }
 
@@ -213,7 +215,8 @@ void main() {
       final escapeDirLink = Link('${pickerDir.path}/escape_dir');
       try {
         escapeDirLink.createSync(outsideSub.path);
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
         return;
       }
 
@@ -236,7 +239,8 @@ void main() {
       final symlinkedRoot = Link('${tempBase.path}/symlinked_picker');
       try {
         symlinkedRoot.createSync(siblingDir.path);
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
         return;
       }
 
@@ -277,7 +281,8 @@ void main() {
       try {
         linkA.createSync(linkB.path);
         linkB.createSync(linkA.path);
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
         return;
       }
 
@@ -296,7 +301,8 @@ void main() {
       final uncLink = Link('${pickerDir.path}/unc_link');
       try {
         uncLink.createSync('//evil.example/share/secret.txt');
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
         return;
       }
 
@@ -308,6 +314,19 @@ void main() {
         isFilePathWithinDirectory(pickerDir.path, '${uncLink.path}/nested.txt'),
         isFalse,
       );
+    });
+
+    test('handles self-referential symlink loops on filesystem safely', () {
+      final loopLink = Link('${pickerDir.path}/self_loop');
+      try {
+        loopLink.createSync('self_loop');
+      } on FileSystemException catch (error) {
+        markTestSkipped('Symlink creation unavailable: ${error.message}');
+        return;
+      }
+
+      expect(fsResolveCanonicalFileSystemPath(loopLink.path), '');
+      expect(isFilePathWithinDirectory(pickerDir.path, loopLink.path), isFalse);
     });
   });
 
@@ -420,6 +439,357 @@ void main() {
         ),
         isNull,
       );
+    });
+  });
+
+  group('PR #7 post-merge path and link boundary hardening', () {
+    test(
+        'clearTemporaryDirectoryWithinRoot rejects UNC, double-slash, drive-relative, and relative paths without probing OS',
+        () {
+      final probedPaths = <String>[];
+      fsOpsOverride = AttachmentFsOps(
+        entityTypeSync: (path, {required bool followLinks}) {
+          probedPaths.add(path);
+          return FileSystemEntityType.notFound;
+        },
+      );
+      addTearDown(() => fsOpsOverride = null);
+
+      const rejectedPaths = [
+        '//',
+        '///',
+        r'\\',
+        r'\\\',
+        'C:',
+        r'\\server\share',
+        r'\\server\share\',
+        r'\\server\share\dir\file',
+        'relative/path',
+      ];
+      for (final rawPath in rejectedPaths) {
+        expect(
+          clearTemporaryDirectoryWithinRoot(rawPath),
+          0,
+          reason: 'Expected 0 deletions for rejected path: $rawPath',
+        );
+      }
+      expect(probedPaths, isEmpty);
+    });
+
+    test(
+        'rejects symlinks and mount points resolving to UNC, double-slash, or drive-relative targets',
+        () {
+      const posixDirs = {'/tmp', '/tmp/picker', '/tmp/picker/mount'};
+      const winDirs = {'C:/tmp', 'C:/tmp/picker'};
+      const uncLinks = {
+        '/tmp/picker/unc_live': r'\\server\share\secret.txt',
+      };
+      const danglingTargets = {
+        '/tmp/picker/unc_dangling': r'\\server\share\missing.txt',
+        '/tmp/picker/double_slash_dangling': '//evil/share/missing.txt',
+        'C:/tmp/picker/drive_rel_dangling': 'C:secret.txt',
+      };
+
+      fsOpsOverride = AttachmentFsOps(
+        entityTypeSync: (path, {required bool followLinks}) {
+          if (posixDirs.contains(path) || winDirs.contains(path)) {
+            return FileSystemEntityType.directory;
+          }
+          if (uncLinks.containsKey(path) || danglingTargets.containsKey(path)) {
+            return FileSystemEntityType.link;
+          }
+          return FileSystemEntityType.notFound;
+        },
+        resolveSymbolicLinksSync: (path, type) {
+          if (path == '/tmp/picker/mount') {
+            return r'\\server\share\data';
+          }
+          if (uncLinks.containsKey(path)) {
+            return uncLinks[path]!;
+          }
+          if (danglingTargets.containsKey(path)) {
+            throw const FileSystemException('dangling target');
+          }
+          return path;
+        },
+        linkTargetSync: (path) {
+          if (uncLinks.containsKey(path)) {
+            return uncLinks[path]!;
+          }
+          if (danglingTargets.containsKey(path)) {
+            return danglingTargets[path]!;
+          }
+          throw const FileSystemException('not a link');
+        },
+      );
+      addTearDown(() => fsOpsOverride = null);
+
+      expect(fsResolveCanonicalFileSystemPath('/tmp/picker/unc_live'), '');
+      expect(
+        isFilePathWithinDirectory('/tmp/picker', '/tmp/picker/unc_live'),
+        isFalse,
+      );
+
+      expect(fsResolveCanonicalFileSystemPath('/tmp/picker/unc_dangling'), '');
+      expect(
+        isFilePathWithinDirectory('/tmp/picker', '/tmp/picker/unc_dangling'),
+        isFalse,
+      );
+
+      expect(
+        fsResolveCanonicalFileSystemPath('/tmp/picker/double_slash_dangling'),
+        '',
+      );
+      expect(
+        isFilePathWithinDirectory(
+          '/tmp/picker',
+          '/tmp/picker/double_slash_dangling',
+        ),
+        isFalse,
+      );
+
+      expect(
+        fsResolveCanonicalFileSystemPath('C:/tmp/picker/drive_rel_dangling'),
+        '',
+      );
+      expect(
+        isFilePathWithinDirectory(
+          'C:/tmp/picker',
+          'C:/tmp/picker/drive_rel_dangling',
+        ),
+        isFalse,
+      );
+
+      expect(
+        fsResolveCanonicalFileSystemPath('/tmp/picker/mount/file.txt'),
+        '',
+      );
+      expect(
+        isFilePathWithinDirectory('/tmp/picker', '/tmp/picker/mount/file.txt'),
+        isFalse,
+      );
+    });
+
+    test('normalizes Windows drive roots and rejects bare drive or UNC paths',
+        () {
+      expect(normalizeCanonicalPath(r'C:\'), 'C:/');
+      expect(normalizeCanonicalPath('C:/'), 'C:/');
+      expect(fsResolveCanonicalFileSystemPath(r'C:\'), 'C:/');
+      expect(fsResolveCanonicalFileSystemPath('C:/'), 'C:/');
+
+      for (final invalid in [
+        'C:',
+        r'C:rel\file.txt',
+        r'\\server\share',
+        r'\\server\share\',
+        r'\\server\share\dir\file.txt',
+        '//',
+        r'\\',
+      ]) {
+        expect(normalizeCanonicalPath(invalid), '', reason: invalid);
+        expect(fsResolveCanonicalFileSystemPath(invalid), '', reason: invalid);
+      }
+
+      expect(isPathWithinDirectory(r'C:\', r'C:\dir\file.txt'), isTrue);
+      expect(isPathWithinDirectory('C:/', r'c:\dir\file.txt'), isTrue);
+      expect(isPathWithinDirectory(r'C:\', r'C:\'), isFalse);
+      expect(
+        isPathWithinDirectory(r'C:\', r'C:\', allowEqual: true),
+        isTrue,
+      );
+      expect(isPathWithinDirectory(r'C:\', r'D:\dir\file.txt'), isFalse);
+      expect(isPathWithinDirectory('C:', r'C:\dir\file.txt'), isFalse);
+      expect(
+        isPathWithinDirectory(
+          r'\\server\share',
+          r'\\server\share\dir\file.txt',
+        ),
+        isFalse,
+      );
+      expect(
+        isPathWithinDirectory(
+          r'\\server\share\',
+          r'\\server\share\dir\file.txt',
+        ),
+        isFalse,
+      );
+    });
+
+    test('clearTemporaryDirectoryWithinRoot refuses filesystem and drive roots',
+        () {
+      fsOpsOverride = AttachmentFsOps(
+        entityTypeSync: (path, {required bool followLinks}) =>
+            FileSystemEntityType.directory,
+        resolveSymbolicLinksSync: (path, type) => path,
+      );
+      addTearDown(() => fsOpsOverride = null);
+
+      for (final rootPath in [
+        '/',
+        r'C:\',
+        'C:/',
+        r'C:\sub\..',
+        '/tmp/..',
+      ]) {
+        expect(
+          clearTemporaryDirectoryWithinRoot(rootPath),
+          0,
+          reason: 'Expected root clearing refusal for $rootPath',
+        );
+      }
+    });
+
+    test(
+        'deleteTemporaryFileWithinRoot rejects UNC or bare drive paths and skips invalid prune roots',
+        () {
+      final tempBase =
+          Directory.systemTemp.createTempSync('hanassik_prune_guard_');
+      addTearDown(() {
+        if (tempBase.existsSync()) {
+          tempBase.deleteSync(recursive: true);
+        }
+      });
+
+      final pickerDir = Directory('${tempBase.path}/file_picker')..createSync();
+      final subDir = Directory('${pickerDir.path}/1003')..createSync();
+      final insideFile = File('${subDir.path}/temp.bin')
+        ..writeAsBytesSync([1, 2, 3]);
+
+      expect(
+        deleteTemporaryFileWithinRoot(r'\\server\share', insideFile.path),
+        isFalse,
+      );
+      expect(
+        deleteTemporaryFileWithinRoot('C:', insideFile.path),
+        isFalse,
+      );
+      expect(
+        deleteTemporaryFileWithinRoot(
+          pickerDir.path,
+          r'\\server\share\temp.bin',
+        ),
+        isFalse,
+      );
+      expect(
+        deleteTemporaryFileWithinRoot(pickerDir.path, 'C:temp.bin'),
+        isFalse,
+      );
+      expect(insideFile.existsSync(), isTrue);
+
+      const defaultOps = AttachmentFsOps();
+      final probedPaths = <String>[];
+      fsOpsOverride = AttachmentFsOps(
+        entityTypeSync: (path, {required bool followLinks}) {
+          probedPaths.add(path);
+          return defaultOps.entityTypeSync(path, followLinks: followLinks);
+        },
+        resolveSymbolicLinksSync: defaultOps.resolveSymbolicLinksSync,
+        linkTargetSync: defaultOps.linkTargetSync,
+      );
+      addTearDown(() => fsOpsOverride = null);
+
+      for (final invalidPruneRoot in [
+        '//',
+        r'\\',
+        r'\\server\share\',
+        'C:',
+      ]) {
+        final file =
+            File('${subDir.path}/file_${invalidPruneRoot.hashCode}.bin')
+              ..writeAsBytesSync([1]);
+        expect(
+          deleteTemporaryFileWithinRoot(
+            pickerDir.path,
+            file.path,
+            pruneEmptyParentWithinRoot: invalidPruneRoot,
+          ),
+          isTrue,
+        );
+        expect(file.existsSync(), isFalse);
+      }
+
+      expect(subDir.existsSync(), isTrue);
+      expect(probedPaths.contains('/'), isFalse);
+      expect(probedPaths.contains(r'\'), isFalse);
+      expect(probedPaths.contains(r'\\server\share'), isFalse);
+      expect(probedPaths.contains('C:'), isFalse);
+    });
+
+    test('enforces LinkBudget(40) exhaustion and bounded symlink loop checks',
+        () {
+      const dirs = {'/tmp', '/tmp/picker'};
+      final links = <String, String>{};
+      for (var i = 0; i < 41; i++) {
+        links['/tmp/picker/l$i'] = i == 40 ? 'missing.txt' : 'l${i + 1}';
+      }
+      links['/tmp/picker/self'] = 'self';
+      links['/tmp/picker/abs_self'] = '/tmp/picker/abs_self';
+      links['/tmp/picker/cycle_a'] = 'cycle_b';
+      links['/tmp/picker/cycle_b'] = 'cycle_a';
+
+      var linkLookups = 0;
+      fsOpsOverride = AttachmentFsOps(
+        entityTypeSync: (path, {required bool followLinks}) {
+          if (dirs.contains(path)) {
+            return FileSystemEntityType.directory;
+          }
+          if (links.containsKey(path)) {
+            return FileSystemEntityType.link;
+          }
+          return FileSystemEntityType.notFound;
+        },
+        resolveSymbolicLinksSync: (path, type) {
+          if (links.containsKey(path)) {
+            throw const FileSystemException('dangling or cyclic link');
+          }
+          return path;
+        },
+        linkTargetSync: (path) {
+          linkLookups++;
+          final target = links[path];
+          if (target == null) {
+            throw const FileSystemException('not a link');
+          }
+          return target;
+        },
+      );
+      addTearDown(() => fsOpsOverride = null);
+
+      // Exactly 40 link expansions (ok_40_start -> l1 -> ... -> l40 -> missing.txt)
+      // has 41 links above; l1 -> ... -> l40 -> missing.txt is 40 links!
+      linkLookups = 0;
+      expect(
+        fsResolveCanonicalFileSystemPath('/tmp/picker/l1'),
+        '/tmp/picker/missing.txt',
+      );
+      expect(linkLookups, 40);
+      expect(
+        isFilePathWithinDirectory('/tmp/picker', '/tmp/picker/l1'),
+        isTrue,
+      );
+
+      // 41 link expansions (l0 -> l1 -> ... -> l40) exhausts _LinkBudget(40).
+      linkLookups = 0;
+      expect(fsResolveCanonicalFileSystemPath('/tmp/picker/l0'), '');
+      expect(linkLookups, 40);
+      expect(
+        isFilePathWithinDirectory('/tmp/picker', '/tmp/picker/l0'),
+        isFalse,
+      );
+
+      for (final loopPath in [
+        '/tmp/picker/self',
+        '/tmp/picker/abs_self',
+        '/tmp/picker/cycle_a',
+      ]) {
+        linkLookups = 0;
+        expect(fsResolveCanonicalFileSystemPath(loopPath), '');
+        expect(linkLookups, 40);
+        expect(
+          isFilePathWithinDirectory('/tmp/picker', loopPath),
+          isFalse,
+        );
+      }
     });
   });
 }

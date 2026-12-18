@@ -1627,4 +1627,118 @@ void main() {
     expect(find.text('stream-only.txt'), findsOneWidget);
     expect(find.text('첨부파일 1개를 추가하고 2개는 제외했습니다.'), findsOneWidget);
   });
+
+  testWidgets(
+      'aborts attachment save cleanly and cleans temp files if run is deleted while picking',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final tempCache =
+        Directory.systemTemp.createTempSync('hanassik_disappear_');
+    final pickerDir = Directory('${tempCache.path}/file_picker/9001')
+      ..createSync(recursive: true);
+    final pickedFile = File('${pickerDir.path}/late.txt')
+      ..writeAsStringSync('late');
+    addTearDown(() {
+      if (tempCache.existsSync()) {
+        tempCache.deleteSync(recursive: true);
+      }
+    });
+
+    var nativeClearCount = 0;
+    PickerCacheBridge.appCacheDirOverride = () async => tempCache.path;
+    PickerCacheBridge.pickerCacheDirOverride =
+        () async => '${tempCache.path}/file_picker';
+    PickerCacheBridge.clearPickerCacheOverride = () async {
+      nativeClearCount++;
+      clearTemporaryDirectoryWithinRoot('${tempCache.path}/file_picker');
+      return true;
+    };
+    addTearDown(() {
+      PickerCacheBridge.appCacheDirOverride = null;
+      PickerCacheBridge.pickerCacheDirOverride = null;
+      PickerCacheBridge.clearPickerCacheOverride = null;
+    });
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '남은 업무', steps: ['1']));
+    await store.startRun(WorkTemplate(id: 't2', title: '삭제될 업무', steps: ['1']));
+    final deletedRunId = store.runs.first.id;
+    final remainingRunId = store.runs.last.id;
+
+    final pickCompleter = Completer<List<PlatformFile>>();
+    final lateFile = _FakePlatformFile(
+      name: 'late.txt',
+      path: pickedFile.path,
+      syncLength: 4,
+      streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3, 4])),
+    );
+    final picker = TestFilePicker(
+      null,
+      null,
+      null,
+      false,
+      () => pickCompleter.future,
+    );
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AnimatedBuilder(
+            animation: store,
+            builder: (context, _) => HanassikHome(store: store),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('첨부').first);
+      await tester.tap(find.text('첨부').first);
+      await tester.pump();
+
+      await store.deleteRun(deletedRunId);
+      await tester.pump();
+
+      pickCompleter.complete([lateFile]);
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pumpAndSettle();
+
+      expect(lateFile.readAsByteStreamCalled, isFalse);
+      expect(picker.clearTemporaryFilesCount, 1);
+      expect(nativeClearCount, 1);
+      expect(pickedFile.existsSync(), isFalse);
+      expect(store.runs.map((run) => run.id).toList(), [remainingRunId]);
+      expect(store.runs.single.attachments, isEmpty);
+      expect(find.text('첨부파일을 저장하지 못했습니다.'), findsOneWidget);
+
+      FilePickerPlatform.instance = TestFilePicker([
+        _FakePlatformFile(
+          name: 'after.txt',
+          syncLength: 2,
+          streamBuilder: () => Stream.value(Uint8List.fromList([7, 8])),
+        ),
+      ]);
+      await tester.ensureVisible(find.text('첨부'));
+      await tester.tap(find.text('첨부'));
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+      }
+      await tester.pumpAndSettle();
+
+      expect(store.runs.single.attachments.single.name, 'after.txt');
+      expect(find.text('after.txt'), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
 }

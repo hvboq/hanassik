@@ -1999,6 +1999,89 @@ void main() {
     expect(reloaded.recoveredFromStorage, isFalse);
     expect(reloaded.runs.length, store.runs.length);
   });
+
+  test(
+      'WorkAttachment null and omitted mimeType round-trip and reload without false recovery',
+      () async {
+    final encoded = base64Encode([1, 2, 3]);
+    final created = WorkAttachment(
+      id: 'att-null',
+      name: 'note.bin',
+      dataBase64: encoded,
+    );
+    final serialized = created.toJson();
+    expect(serialized.containsKey('mimeType'), isTrue);
+    expect(serialized['mimeType'], isNull);
+
+    expect(WorkAttachment.fromJson(serialized).mimeType, isNull);
+    final legacyJson = Map<String, dynamic>.from(serialized)
+      ..remove('mimeType');
+    expect(WorkAttachment.fromJson(legacyJson).mimeType, isNull);
+
+    final store = await HanassikStore.load();
+    await store.startRun(
+      WorkTemplate(id: 't-null', title: '널 MIME 테스트', steps: ['확인']),
+    );
+    final added = await store.addAttachments(store.runs.single.id, [created]);
+    expect(added, isTrue);
+
+    final prefs = await SharedPreferences.getInstance();
+    final savedRuns = jsonDecode(prefs.getString(_runsKey)!) as List;
+    final savedAttachments = savedRuns.single['attachments'] as List;
+    expect(savedAttachments.single.containsKey('mimeType'), isTrue);
+    expect(savedAttachments.single['mimeType'], isNull);
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs.single.attachments.single.mimeType, isNull);
+
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '[]',
+      'hanassik.hasSeededDefaults': true,
+      _runsKey: jsonEncode([
+        {
+          'id': 'legacy-run',
+          'title': '레거시 업무',
+          'templateTitle': '레거시 업무',
+          'note': '',
+          'steps': ['단계'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'legacy-att',
+              'name': 'legacy.bin',
+              'dataBase64': encoded,
+            },
+          ],
+        },
+      ]),
+    });
+
+    final legacyStore = await HanassikStore.load();
+    expect(legacyStore.recoveredFromStorage, isFalse);
+    expect(legacyStore.runs.single.attachments.single.id, 'legacy-att');
+    expect(legacyStore.runs.single.attachments.single.mimeType, isNull);
+  });
+
+  test('addAttachments returns false when target run is missing', () async {
+    final preferences = await SharedPreferences.getInstance();
+    final store = HanassikStore(preferences);
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '존재 업무', steps: ['확인']),
+    );
+
+    final saved = await store.addAttachments('missing-run-id', [
+      WorkAttachment(
+        id: 'att1',
+        name: 'file.txt',
+        dataBase64: base64Encode([1, 2, 3]),
+      ),
+    ]);
+
+    expect(saved, isFalse);
+    expect(store.runs.single.attachments, isEmpty);
+  });
 }
 
 class _SpySharedPreferences implements SharedPreferences {
