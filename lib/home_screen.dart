@@ -11,6 +11,20 @@ import 'attachment_guard.dart';
 import 'hanassik_store.dart';
 import 'models.dart';
 
+@visibleForTesting
+bool isDecodedPreviewWithinBounds(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  final fitsNormal = width <= HanassikStore.maxPreviewWidth &&
+      height <= HanassikStore.maxPreviewHeight;
+  final fitsRotated = width <= HanassikStore.maxPreviewHeight &&
+      height <= HanassikStore.maxPreviewWidth;
+  return (fitsNormal || fitsRotated) &&
+      width * height <=
+          HanassikStore.maxPreviewWidth * HanassikStore.maxPreviewHeight;
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -19,7 +33,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  late final Future<HanassikStore> _storeFuture;
+  late Future<HanassikStore> _storeFuture;
 
   @override
   void initState() {
@@ -27,16 +41,31 @@ class _HomeScreenState extends State<HomeScreen> {
     _storeFuture = HanassikStore.load();
   }
 
+  void _reloadStore() {
+    setState(() {
+      _storeFuture = HanassikStore.load();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<HanassikStore>(
       future: _storeFuture,
       builder: (context, snapshot) {
-        if (snapshot.hasError) {
+        if (snapshot.connectionState != ConnectionState.done) {
           return const SafeArea(
             bottom: false,
             child: Scaffold(
-              body: LoadErrorState(),
+              body: Center(child: CircularProgressIndicator()),
+            ),
+          );
+        }
+
+        if (snapshot.hasError) {
+          return SafeArea(
+            bottom: false,
+            child: Scaffold(
+              body: LoadErrorState(onRetry: _reloadStore),
             ),
           );
         }
@@ -60,14 +89,18 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 class LoadErrorState extends StatelessWidget {
-  const LoadErrorState({super.key});
+  const LoadErrorState({super.key, this.onRetry});
+
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
-    return const EmptyState(
+    return EmptyState(
       icon: Icons.error_outline,
       title: '데이터를 불러오지 못했습니다',
-      message: '브라우저 저장소를 확인한 뒤 앱을 다시 열어주세요.',
+      message: '저장소를 확인한 뒤 다시 시도해주세요.',
+      actionLabel: onRetry == null ? null : '다시 시도',
+      onAction: onRetry,
     );
   }
 }
@@ -185,6 +218,7 @@ class _RunsViewState extends State<RunsView> {
         title: '진행 중인 업무가 없습니다',
         message: '템플릿 탭에서 반복 업무를 시작하면 체크리스트가 만들어집니다.',
         actionLabel: '템플릿 보기',
+        hasFab: true,
       );
     }
 
@@ -206,7 +240,12 @@ class _RunsViewState extends State<RunsView> {
         totalStepCount == 0 ? 0.0 : completedStepCount / totalStepCount;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        16 + MediaQuery.paddingOf(context).bottom,
+      ),
       children: [
         RunsSummary(
           activeCount: activeCount,
@@ -242,6 +281,9 @@ class _RunsViewState extends State<RunsView> {
                 onToggle: (index, value) =>
                     _toggleRunStep(context, run, index, value),
                 onEditDetails: () => _editRunDetails(context, run),
+                onDelete: () async {
+                  await _confirmAndDeleteRun(context, run);
+                },
                 onAddAttachments: () => _addAttachments(context, run),
                 onRemoveAttachment: (attachment) =>
                     _removeAttachment(context, run, attachment),
@@ -250,20 +292,26 @@ class _RunsViewState extends State<RunsView> {
           ),
         if (doneRuns.isNotEmpty) ...[
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
                   '완료된 업무 ${doneRuns.length}개',
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
-              ),
-              TextButton.icon(
-                onPressed: () => _deleteCompletedRuns(context, doneRuns.length),
-                icon: const Icon(Icons.delete_sweep_outlined),
-                label: const Text('완료 기록 정리'),
-              ),
-            ],
+                TextButton.icon(
+                  onPressed: () =>
+                      _deleteCompletedRuns(context, doneRuns.length),
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                  label: const Text('완료 기록 정리'),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           for (final run in doneRuns)
@@ -287,6 +335,9 @@ class _RunsViewState extends State<RunsView> {
                   run: run,
                   onToggle: (index, value) =>
                       _toggleRunStep(context, run, index, value),
+                  onDelete: () async {
+                    await _confirmAndDeleteRun(context, run);
+                  },
                   onAddAttachments: () => _addAttachments(context, run),
                   onRemoveAttachment: (attachment) =>
                       _removeAttachment(context, run, attachment),
@@ -383,9 +434,11 @@ class _RunsViewState extends State<RunsView> {
         return;
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('완료된 업무 $deletedCount개를 삭제했습니다.')),
-      );
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(content: Text('완료된 업무 $deletedCount개를 삭제했습니다.')),
+        );
     } on Object {
       if (context.mounted) {
         _showError(context, '완료된 업무를 삭제하지 못했습니다.');
@@ -469,7 +522,11 @@ class _RunsViewState extends State<RunsView> {
       var hadReadError = false;
       final enforceAndroidPickerBoundary =
           !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
-      for (final file in files.take(remainingSlots)) {
+      for (final file in files.take(HanassikStore.maxRawAttachmentsPerEntry)) {
+        if (attachments.length >= remainingSlots) {
+          skippedCount++;
+          continue;
+        }
         final extracted = _extractPickedFilePath(file);
         if (extracted.isInvalid) {
           skippedCount++;
@@ -569,8 +626,8 @@ class _RunsViewState extends State<RunsView> {
         );
       }
 
-      if (files.length > remainingSlots) {
-        skippedCount += files.length - remainingSlots;
+      if (files.length > HanassikStore.maxRawAttachmentsPerEntry) {
+        skippedCount += files.length - HanassikStore.maxRawAttachmentsPerEntry;
       }
 
       if (attachments.isEmpty && hadReadError) {
@@ -667,7 +724,8 @@ class _RunsViewState extends State<RunsView> {
     WorkRun run,
     WorkAttachment attachment,
   ) async {
-    if (!_removingAttachmentIds.add(attachment.id)) {
+    final removalKey = '${run.id}:${attachment.id}';
+    if (!_removingAttachmentIds.add(removalKey)) {
       return;
     }
     try {
@@ -682,7 +740,7 @@ class _RunsViewState extends State<RunsView> {
         _showError(context, '첨부파일을 삭제하지 못했습니다.');
       }
     } finally {
-      _removingAttachmentIds.remove(attachment.id);
+      _removingAttachmentIds.remove(removalKey);
     }
   }
 }
@@ -721,7 +779,11 @@ class RunsSummary extends StatelessWidget {
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 12),
-          LinearProgressIndicator(value: progress),
+          LinearProgressIndicator(
+            value: progress,
+            semanticsLabel: '전체 진행률',
+            semanticsValue: '${(progress * 100).round()}%',
+          ),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -791,6 +853,7 @@ class RunCard extends StatelessWidget {
     required this.onAddAttachments,
     required this.onRemoveAttachment,
     this.onEditDetails,
+    this.onDelete,
   });
 
   final WorkRun run;
@@ -798,6 +861,7 @@ class RunCard extends StatelessWidget {
   final Future<void> Function() onAddAttachments;
   final Future<void> Function(WorkAttachment attachment) onRemoveAttachment;
   final Future<void> Function()? onEditDetails;
+  final Future<void> Function()? onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -843,12 +907,26 @@ class RunCard extends StatelessWidget {
                 if (run.isDone)
                   Padding(
                     padding: const EdgeInsets.only(right: 4),
-                    child: Icon(Icons.check_circle, color: colorScheme.primary),
+                    child: Icon(
+                      Icons.check_circle,
+                      color: colorScheme.primary,
+                      semanticLabel: '완료',
+                    ),
+                  ),
+                if (onDelete != null)
+                  IconButton(
+                    tooltip: '삭제',
+                    onPressed: onDelete,
+                    icon: const Icon(Icons.delete_outline),
                   ),
               ],
             ),
             const SizedBox(height: 10),
-            LinearProgressIndicator(value: run.progress),
+            LinearProgressIndicator(
+              value: run.progress,
+              semanticsLabel: '업무 진행률',
+              semanticsValue: '${(run.progress * 100).round()}%',
+            ),
             const SizedBox(height: 8),
             Text('${run.completedCount}/${run.steps.length} 완료'),
             if (run.note.isNotEmpty) ...[
@@ -1038,8 +1116,8 @@ class _AttachmentTileState extends State<AttachmentTile> {
         }
         buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
         descriptor = await ui.ImageDescriptor.encoded(buffer);
-        final width = descriptor.width;
-        final height = descriptor.height;
+        final width = kIsWeb ? inspection.width : descriptor.width;
+        final height = kIsWeb ? inspection.height : descriptor.height;
         if (width <= 0 ||
             height <= 0 ||
             width > HanassikStore.maxImageDimension ||
@@ -1066,8 +1144,7 @@ class _AttachmentTileState extends State<AttachmentTile> {
         final image = (await codec.getNextFrame()).image;
         if (!mounted ||
             generation != _generation ||
-            image.width > HanassikStore.maxPreviewWidth ||
-            image.height > HanassikStore.maxPreviewHeight) {
+            !isDecodedPreviewWithinBounds(image.width, image.height)) {
           image.dispose();
         } else {
           setState(() => _preview = image);
@@ -1227,11 +1304,17 @@ class TemplatesView extends StatelessWidget {
         icon: Icons.library_add_outlined,
         title: '저장된 템플릿이 없습니다',
         message: '반복되는 업무 순서를 템플릿으로 먼저 저장하세요.',
+        hasFab: true,
       );
     }
 
     return ListView.builder(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        96 + MediaQuery.paddingOf(context).bottom,
+      ),
       itemCount: store.templates.length,
       itemBuilder: (context, index) {
         final template = store.templates[index];
@@ -1271,6 +1354,12 @@ class TemplatesView extends StatelessWidget {
                           tooltip: '수정',
                           onPressed: () => _editTemplate(context, template),
                           icon: const Icon(Icons.edit_outlined),
+                        ),
+                        IconButton(
+                          tooltip: '삭제',
+                          onPressed: () =>
+                              _confirmAndDeleteTemplate(context, template),
+                          icon: const Icon(Icons.delete_outline),
                         ),
                       ],
                     ),
@@ -1341,9 +1430,11 @@ class TemplatesView extends StatelessWidget {
     }
 
     DefaultTabController.of(context).animateTo(0);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('"${startedRun.title}" 업무를 시작했습니다.')),
-    );
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(content: Text('"${startedRun.title}" 업무를 시작했습니다.')),
+      );
   }
 
   Future<void> _editTemplate(
@@ -1662,6 +1753,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
             scrollController: _scrollController,
             buildDefaultDragHandles: false,
             onReorderItem: (oldIndex, newIndex) {
+              if (_isSaving) {
+                return;
+              }
               setState(() {
                 final item = _stepControllers.removeAt(oldIndex);
                 _stepControllers.insert(newIndex, item);
@@ -1713,8 +1807,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                     ),
                   ),
                 TextButton.icon(
-                  onPressed: _stepControllers.length >=
-                          HanassikStore.maxStepsPerTemplate
+                  onPressed: _isSaving ||
+                          _stepControllers.length >=
+                              HanassikStore.maxStepsPerTemplate
                       ? null
                       : _addStep,
                   icon: const Icon(Icons.add),
@@ -1740,9 +1835,14 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                     children: [
                       ReorderableDragStartListener(
                         index: index,
-                        child: const Padding(
-                          padding: EdgeInsets.only(top: 16, right: 8),
-                          child: Icon(Icons.drag_indicator, color: Colors.grey),
+                        enabled: !_isSaving,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 16, right: 8),
+                          child: Icon(
+                            Icons.drag_indicator,
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                       Expanded(
@@ -1773,7 +1873,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                           padding: const EdgeInsets.only(left: 8, top: 4),
                           child: IconButton(
                             tooltip: '항목 삭제',
-                            onPressed: () => _removeStep(index),
+                            onPressed: _isSaving || _stepControllers.length <= 1
+                                ? null
+                                : () => _removeStep(index),
                             icon: const Icon(Icons.remove_circle_outline),
                           ),
                         ),
@@ -1894,7 +1996,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
   }
 
   void _addStep() {
-    if (_stepControllers.length >= HanassikStore.maxStepsPerTemplate) {
+    if (_isSaving ||
+        _stepControllers.length >= HanassikStore.maxStepsPerTemplate) {
       return;
     }
 
@@ -1905,7 +2008,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
   }
 
   void _removeStep(int index) {
-    if (_stepControllers.length == 1 ||
+    if (_isSaving ||
+        _stepControllers.length == 1 ||
         index < 0 ||
         index >= _stepControllers.length) {
       return;
@@ -1952,18 +2056,27 @@ class EmptyState extends StatelessWidget {
     required this.title,
     required this.message,
     this.actionLabel,
+    this.onAction,
+    this.hasFab = false,
   });
 
   final IconData icon;
   final String title;
   final String message;
   final String? actionLabel;
+  final VoidCallback? onAction;
+  final bool hasFab;
 
   @override
   Widget build(BuildContext context) {
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: EdgeInsets.fromLTRB(
+          24,
+          24,
+          24,
+          (hasFab ? 96 : 24) + MediaQuery.paddingOf(context).bottom,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1979,7 +2092,8 @@ class EmptyState extends StatelessWidget {
             if (actionLabel != null) ...[
               const SizedBox(height: 16),
               FilledButton(
-                onPressed: () => DefaultTabController.of(context).animateTo(1),
+                onPressed: onAction ??
+                    () => DefaultTabController.of(context).animateTo(1),
                 child: Text(actionLabel!),
               ),
             ],

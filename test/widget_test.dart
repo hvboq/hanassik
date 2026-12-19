@@ -384,6 +384,16 @@ void main() {
         streamBuilder: () => Stream.value(Uint8List.fromList([4, 5, 6])),
       ),
       _FakePlatformFile(
+        name: 'ok3.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([7, 8, 9])),
+      ),
+      _FakePlatformFile(
+        name: 'ok4.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([10, 11, 12])),
+      ),
+      _FakePlatformFile(
         name: 'sixth-excess.txt',
         syncLength: 3,
         streamBuilder: excessStream,
@@ -406,18 +416,19 @@ void main() {
 
     // Stream stopped once > 2 MiB (5 chunks of 512 KiB = 2.5 MiB), not all 10.
     expect(oversizedChunksRead, lessThanOrEqualTo(5));
-    // 6th file beyond maxAttachmentsPerRun (5) was never streamed.
+    // Excess file beyond maxAttachmentsPerRun (5) accepted slots was never streamed.
     expect(excessStreamRead, isFalse);
     // Oversized stream and PNG dimension bomb were rejected before persistence.
     expect(find.text('oversized.bin'), findsNothing);
     expect(find.text('bomb.png'), findsNothing);
+    expect(find.text('sixth-excess.txt'), findsNothing);
     // Spoofed fake.png is kept only as a non-image file tile (never decoded).
     expect(find.text('fake.png'), findsOneWidget);
     expect(find.byType(RawImage), findsNothing);
     expect(find.byIcon(Icons.image_outlined), findsNothing);
     expect(
       find.byIcon(Icons.insert_drive_file_outlined),
-      findsNWidgets(3),
+      findsNWidgets(5),
     );
     expect(picker.clearTemporaryFilesCount, 1);
     expect(HanassikStore.maxAttachmentsPerRun, 5);
@@ -1740,5 +1751,419 @@ void main() {
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets('keeps the last template clear of the create button',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      'hanassik.templates': jsonEncode([
+        {
+          'id': 'tpl-1',
+          'title': '오전 오픈 준비',
+          'steps': ['불 켜기', '포스 점검', '재고 확인', '매장 정리'],
+        },
+        {
+          'id': 'tpl-2',
+          'title': '점심 피크 점검',
+          'steps': ['테이블 정리', '재료 보충', '대기 안내', '음료 확인'],
+        },
+        {
+          'id': 'tpl-3',
+          'title': '마감 정산',
+          'steps': ['매출 집계', '현금 시재 확인', '주방 마감', '보안 잠금'],
+        },
+      ]),
+    });
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    await tester.drag(find.byType(ListView), const Offset(0, -600));
+    await tester.pumpAndSettle();
+
+    final lastTemplateCard = find.ancestor(
+      of: find.text('마감 정산'),
+      matching: find.byType(Card),
+    );
+    final createFab = find.byType(FloatingActionButton);
+
+    expect(
+      tester.getBottomLeft(lastTemplateCard).dy,
+      lessThan(tester.getTopLeft(createFab).dy),
+    );
+
+    await tester.tap(
+      find.descendant(
+        of: lastTemplateCard,
+        matching: find.text('이 템플릿으로 시작'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('진행 업무 시작'), findsOneWidget);
+
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('"마감 정산" 업무를 시작했습니다.'), findsOneWidget);
+  });
+
+  testWidgets(
+      'applies bottom safe area padding in RunsView and keeps EmptyState action clear of FAB on short viewports',
+      (tester) async {
+    const bottomInset = 48.0;
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store
+        .startRun(WorkTemplate(id: 't1', title: '하단 패딩 확인', steps: ['1']));
+
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(bottom: bottomInset);
+    tester.view.viewPadding = const FakeViewPadding(bottom: bottomInset);
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final runsList = tester.widget<ListView>(find.byType(ListView));
+    final resolvedPadding = runsList.padding!.resolve(TextDirection.ltr);
+    expect(resolvedPadding.bottom, greaterThanOrEqualTo(64.0));
+
+    // Short viewport empty state: action button clears FAB when scrolled to bottom.
+    tester.view.physicalSize = const Size(640, 260);
+    tester.view.padding = FakeViewPadding.zero;
+    tester.view.viewPadding = FakeViewPadding.zero;
+
+    final emptyStore = HanassikStore(_ControlledSharedPreferences());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: emptyStore,
+          builder: (context, _) => HanassikHome(store: emptyStore),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.drag(
+      find.byType(SingleChildScrollView),
+      const Offset(0, -300),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final actionButton = find.widgetWithText(FilledButton, '템플릿 보기');
+    final fab = find.byType(FloatingActionButton);
+    expect(
+      tester.getBottomLeft(actionButton).dy,
+      lessThan(tester.getTopLeft(fab).dy),
+    );
+  });
+
+  testWidgets(
+      'accepts valid file after skipped oversized file when only one attachment slot remains',
+      (tester) async {
+    tester.view.physicalSize = const Size(1000, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.startRun(WorkTemplate(id: 't1', title: '슬롯 확인', steps: ['1']));
+    final runId = store.runs.single.id;
+    await store.addAttachments(runId, [
+      for (var i = 1; i <= 4; i++)
+        WorkAttachment(
+          id: 'existing-$i',
+          name: 'existing-$i.txt',
+          dataBase64: base64Encode([i]),
+        ),
+    ]);
+
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = TestFilePicker([
+      _FakePlatformFile(
+        name: 'oversized.bin',
+        syncLength: HanassikStore.maxAttachmentBytes + 1,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1])),
+      ),
+      _FakePlatformFile(
+        name: 'valid.txt',
+        syncLength: 3,
+        streamBuilder: () => Stream.value(Uint8List.fromList([1, 2, 3])),
+      ),
+    ]);
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('첨부'));
+    await tester.tap(find.text('첨부'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('valid.txt'), findsOneWidget);
+    expect(find.text('oversized.bin'), findsNothing);
+    expect(find.text('첨부파일 1개를 추가하고 1개는 제외했습니다.'), findsOneWidget);
+    expect(store.runs.single.attachments.length, 5);
+  });
+
+  test('isDecodedPreviewWithinBounds allows normal and rotated bounds only',
+      () {
+    expect(isDecodedPreviewWithinBounds(396, 258), isTrue);
+    expect(isDecodedPreviewWithinBounds(344, 258), isTrue);
+    expect(isDecodedPreviewWithinBounds(258, 344), isTrue);
+    expect(isDecodedPreviewWithinBounds(258, 396), isTrue);
+
+    expect(isDecodedPreviewWithinBounds(397, 258), isFalse);
+    expect(isDecodedPreviewWithinBounds(300, 300), isFalse);
+    expect(isDecodedPreviewWithinBounds(0, 100), isFalse);
+    expect(isDecodedPreviewWithinBounds(258, 397), isFalse);
+    expect(isDecodedPreviewWithinBounds(-1, 100), isFalse);
+  });
+
+  testWidgets(
+      'supports accessible delete icon buttons on template and run cards with confirmation',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    // Start a run from the default template first.
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('이 템플릿으로 시작'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('시작'));
+    await tester.pumpAndSettle();
+
+    // Run card delete icon: cancel keeps item, confirm deletes item.
+    expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    expect(find.text('진행 업무 삭제'), findsOneWidget);
+
+    await tester.tap(find.text('취소'));
+    await tester.pumpAndSettle();
+    expect(find.text('신규 고객 온보딩'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    expect(find.text('진행 중인 업무가 없습니다'), findsOneWidget);
+
+    // Template card delete icon: cancel keeps item, confirm deletes item.
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    expect(find.byIcon(Icons.delete_outline), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    expect(find.text('템플릿 삭제'), findsOneWidget);
+
+    await tester.tap(find.text('취소'));
+    await tester.pumpAndSettle();
+    expect(find.text('신규 고객 온보딩'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.delete_outline));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('삭제'));
+    await tester.pumpAndSettle();
+    expect(find.text('저장된 템플릿이 없습니다'), findsOneWidget);
+  });
+
+  testWidgets('LoadErrorState shows Android-friendly copy and retry action',
+      (tester) async {
+    var retried = false;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: LoadErrorState(onRetry: () => retried = true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('데이터를 불러오지 못했습니다'), findsOneWidget);
+    expect(find.text('저장소를 확인한 뒤 다시 시도해주세요.'), findsOneWidget);
+    expect(find.text('다시 시도'), findsOneWidget);
+
+    await tester.tap(find.text('다시 시도'));
+    await tester.pumpAndSettle();
+    expect(retried, isTrue);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+    expect(find.text('하나씩'), findsOneWidget);
+  });
+
+  testWidgets(
+      'renders dark mode cleanly and styles template drag indicator with theme color',
+      (tester) async {
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final scaffoldContext = tester.element(find.byType(Scaffold).first);
+    expect(Theme.of(scaffoldContext).brightness, Brightness.dark);
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    final dragIconFinder = find.byIcon(Icons.drag_indicator).first;
+    final dragIcon = tester.widget<Icon>(dragIconFinder);
+    final expectedColor =
+        Theme.of(tester.element(dragIconFinder)).colorScheme.onSurfaceVariant;
+    expect(dragIcon.color, expectedColor);
+    expect(dragIcon.color, isNot(Colors.grey));
+  });
+
+  testWidgets(
+      'reordering template steps preserves controller text via ObjectKey',
+      (tester) async {
+    await tester.pumpWidget(const HanassikApp());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('템플릿 만들기'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '템플릿 이름'),
+      '순서 변경 템플릿',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 1'),
+      '첫 번째',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 2'),
+      '두 번째',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, '체크 항목 3'),
+      '세 번째',
+    );
+
+    final firstHandle =
+        tester.getCenter(find.byIcon(Icons.drag_indicator).at(0));
+    final thirdHandle =
+        tester.getCenter(find.byIcon(Icons.drag_indicator).at(2));
+    final gesture = await tester.startGesture(firstHandle);
+    await tester.pump(const Duration(milliseconds: 50));
+    final targetY = thirdHandle.dy + 100;
+    const steps = 5;
+    for (var i = 1; i <= steps; i++) {
+      final y = firstHandle.dy + (targetY - firstHandle.dy) * (i / steps);
+      await gesture.moveTo(Offset(thirdHandle.dx, y));
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(FilledButton, '저장'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('순서 변경 템플릿'), findsOneWidget);
+    expect(find.text('1. 두 번째'), findsOneWidget);
+    expect(find.text('2. 세 번째'), findsOneWidget);
+    expect(find.text('3. 첫 번째'), findsOneWidget);
+  });
+
+  testWidgets(
+      'renders active runs, completed runs, and templates without overflow on 360x640 at 1.6x text scale',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final prefs = _ControlledSharedPreferences();
+    final store = HanassikStore(prefs);
+    await store.addTemplate('긴 이름의 반복 업무 템플릿 확인', ['첫 번째 체크 항목', '두 번째 체크 항목']);
+    final template = store.templates.single;
+    await store.startRun(template, title: '진행 중인 긴 업무 제목', note: '테스트 메모');
+    await store.startRun(template, title: '완료된 긴 업무 제목');
+    final completedRunId = store.runs.first.id;
+    await store.toggleStep(completedRunId, 0, true);
+    await store.toggleStep(completedRunId, 1, true);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2F6B4F)),
+          useMaterial3: true,
+        ),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.6),
+          ),
+          child: child!,
+        ),
+        home: AnimatedBuilder(
+          animation: store,
+          builder: (context, _) => HanassikHome(store: store),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final runsScrollable = find.descendant(
+      of: find.byType(RunsView),
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      find.text('완료 기록 정리'),
+      250,
+      scrollable: runsScrollable,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('완료된 업무 1개'), findsOneWidget);
+    expect(find.text('완료 기록 정리'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('완료된 긴 업무 제목'),
+      250,
+      scrollable: runsScrollable,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('완료된 긴 업무 제목'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(Tab, '템플릿'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('긴 이름의 반복 업무 템플릿 확인'), findsOneWidget);
+    expect(find.text('이 템플릿으로 시작'), findsOneWidget);
   });
 }

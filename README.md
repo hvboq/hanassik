@@ -62,14 +62,26 @@ and `Permissions-Policy` at the hosting layer.
 ## Project structure
 
 - `lib/models.dart`: template, run, and attachment data objects.
-- `lib/hanassik_store.dart`: local persistence, validation, recovery, and
-  `ChangeNotifier` state.
-- `lib/home_screen.dart`: tabs, cards, sheets, checklist interactions, and
-  attachment UI.
+- `lib/hanassik_store.dart`: local persistence, validation, storage/pixel
+  budgets, image header inspection, recovery, and `ChangeNotifier` state.
+- `lib/attachment_guard.dart`, `lib/attachment_fs_io.dart`,
+  `lib/attachment_fs_stub.dart`: attachment filename sanitization, bounded
+  stream reading, path-boundary checks, and Android picker-cache bridge.
+- `lib/home_screen.dart`: tabs, cards, sheets, checklist interactions,
+  bounded image previews, and attachment UI.
 - `lib/main.dart`: app entrypoint and Material 3 theme.
-- `test/store_test.dart`: storage recovery, limits, completion, and attachment
-  behavior.
-- `test/widget_test.dart`: user-facing flows and Korean UI copy checks.
+- `android/app/src/main/kotlin/com/hanassik/hanassik/MainActivity.kt`:
+  Android `com.hanassik.hanassik/picker_cache` MethodChannel running cache
+  directory lookups and recursive cleanup on a background executor.
+- `android/app/src/main/res/xml/full_backup_content.xml`,
+  `data_extraction_rules.xml`, `network_security_config.xml`: backup, transfer,
+  and cleartext restrictions.
+- `test/attachment_guard_test.dart`: path-boundary, cleanup, stream, and bridge
+  unit tests.
+- `test/store_test.dart`: storage recovery, budgets, limits, completion, and
+  attachment behavior.
+- `test/widget_test.dart`: user-facing flows, layout/accessibility, and Korean
+  UI copy checks.
 - `.agents/AGENTS.md`: handoff notes for agentic AI sessions modifying this
   repository.
 
@@ -136,14 +148,17 @@ flutter analyze
 flutter test
 ```
 
-For a browser smoke check:
+For a production web build smoke check (which enforces the `web/index.html`
+Content Security Policy, including `connect-src blob:` for `file_picker` reads):
 
 ```sh
-flutter run -d web-server --web-hostname 127.0.0.1 --web-port 3000
+flutter build web
+python3 -m http.server 3000 --bind 127.0.0.1 --directory build/web
 ```
 
-Then open `http://127.0.0.1:3000/` and inspect the visible rendering. Flutter web
-may not expose useful app text through the browser accessibility tree.
+Then open `http://127.0.0.1:3000/` and inspect the visible rendering and
+browser console. Flutter web may not expose useful app text through the browser
+accessibility tree.
 
 ## License
 
