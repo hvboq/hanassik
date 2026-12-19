@@ -5,8 +5,8 @@ class WorkTemplate {
   WorkTemplate({
     required this.id,
     required this.title,
-    required this.steps,
-  });
+    required List<String> steps,
+  }) : steps = List<String>.unmodifiable(steps);
 
   final String id;
   final String title;
@@ -41,13 +41,77 @@ class WorkAttachment {
   final String name;
   final String dataBase64;
   final String? mimeType;
-  Uint8List? _cachedBytes;
 
   bool get isImage => mimeType?.startsWith('image/') ?? false;
 
-  Uint8List get bytes => _cachedBytes ??= base64Decode(dataBase64);
+  Uint8List get bytes {
+    if (validatedDecodedLength(dataBase64) == null) {
+      throw const FormatException('Invalid canonical base64 attachment data.');
+    }
+    return base64Decode(dataBase64);
+  }
 
-  int get byteLength => bytes.lengthInBytes;
+  int get byteLength {
+    final length = validatedDecodedLength(dataBase64);
+    if (length == null) {
+      throw const FormatException('Invalid canonical base64 attachment data.');
+    }
+    return length;
+  }
+
+  static int? validatedDecodedLength(
+    String value, {
+    int? maxDecodedBytes,
+  }) {
+    final length = value.length;
+    if (length == 0 || (length & 3) != 0) {
+      return null;
+    }
+    if (maxDecodedBytes != null) {
+      if (maxDecodedBytes <= 0) {
+        return null;
+      }
+      final maxEncodedLength = 4 * ((maxDecodedBytes + 2) ~/ 3);
+      if (length > maxEncodedLength) {
+        return null;
+      }
+    }
+
+    var padding = 0;
+    if (value.codeUnitAt(length - 1) == 0x3D) {
+      padding = 1;
+      if (value.codeUnitAt(length - 2) == 0x3D) {
+        padding = 2;
+      }
+    }
+
+    final decodedLength = (length ~/ 4) * 3 - padding;
+    if (decodedLength <= 0 ||
+        (maxDecodedBytes != null && decodedLength > maxDecodedBytes)) {
+      return null;
+    }
+
+    final dataEnd = length - padding;
+    for (var i = 0; i < dataEnd; i++) {
+      if (_base64Sextet(value.codeUnitAt(i)) < 0) {
+        return null;
+      }
+    }
+
+    if (padding == 1) {
+      final lastSextet = _base64Sextet(value.codeUnitAt(dataEnd - 1));
+      if ((lastSextet & 0x03) != 0) {
+        return null;
+      }
+    } else if (padding == 2) {
+      final lastSextet = _base64Sextet(value.codeUnitAt(dataEnd - 1));
+      if ((lastSextet & 0x0F) != 0) {
+        return null;
+      }
+    }
+
+    return decodedLength;
+  }
 
   WorkAttachment copyWith({
     String? id,
@@ -88,13 +152,14 @@ class WorkRun {
     required this.id,
     required this.title,
     required this.templateTitle,
-    required this.steps,
+    required List<String> steps,
     required List<bool> checked,
     required this.startedAt,
     List<WorkAttachment> attachments = const [],
     this.note = '',
     this.endedAt,
-  })  : checked = _fitChecked(checked, steps.length),
+  })  : steps = List<String>.unmodifiable(steps),
+        checked = List<bool>.unmodifiable(_fitChecked(checked, steps.length)),
         attachments = List<WorkAttachment>.unmodifiable(attachments);
 
   final String id;
@@ -181,6 +246,19 @@ class WorkRun {
     final rawChecked = _readBoolList(json['checked']);
     final templateTitle = _readString(json['templateTitle']);
     final title = _readString(json['title']);
+    final checked = List<bool>.generate(
+      steps.length,
+      (index) => index < rawChecked.length ? rawChecked[index] : false,
+    );
+    final startedAt =
+        DateTime.tryParse(_readString(json['startedAt'])) ?? DateTime.now();
+    var endedAt = DateTime.tryParse(_readString(json['endedAt']));
+    final isDone = steps.isNotEmpty && checked.every((item) => item);
+    if (!isDone) {
+      endedAt = null;
+    } else if (endedAt != null && endedAt.isBefore(startedAt)) {
+      endedAt = startedAt;
+    }
 
     return WorkRun(
       id: _readString(json['id']),
@@ -188,14 +266,10 @@ class WorkRun {
       templateTitle: templateTitle,
       note: _readString(json['note']),
       steps: steps,
-      checked: List<bool>.generate(
-        steps.length,
-        (index) => index < rawChecked.length ? rawChecked[index] : false,
-      ),
+      checked: checked,
       attachments: _readAttachmentList(json['attachments']),
-      startedAt:
-          DateTime.tryParse(_readString(json['startedAt'])) ?? DateTime.now(),
-      endedAt: DateTime.tryParse(_readString(json['endedAt'])),
+      startedAt: startedAt,
+      endedAt: endedAt,
     );
   }
 }
@@ -232,16 +306,54 @@ List<WorkAttachment> _readAttachmentList(Object? value) {
     return [];
   }
 
-  return value
-      .whereType<Map>()
-      .map((item) => WorkAttachment.fromJson(Map<String, dynamic>.from(item)))
-      .where(
-        (attachment) =>
-            attachment.id.isNotEmpty &&
-            attachment.name.isNotEmpty &&
-            attachment.dataBase64.isNotEmpty,
-      )
-      .toList();
+  final attachments = <WorkAttachment>[];
+  final seenIds = <String>{};
+  for (final item in value) {
+    if (item is! Map) {
+      continue;
+    }
+    final mapped = <String, dynamic>{};
+    var validKeys = true;
+    for (final entry in item.entries) {
+      final key = entry.key;
+      if (key is! String) {
+        validKeys = false;
+        break;
+      }
+      mapped[key] = entry.value;
+    }
+    if (!validKeys) {
+      continue;
+    }
+    final attachment = WorkAttachment.fromJson(mapped);
+    if (attachment.id.isEmpty ||
+        attachment.name.isEmpty ||
+        WorkAttachment.validatedDecodedLength(attachment.dataBase64) == null ||
+        !seenIds.add(attachment.id)) {
+      continue;
+    }
+    attachments.add(attachment);
+  }
+  return attachments;
+}
+
+int _base64Sextet(int codeUnit) {
+  if (codeUnit >= 0x41 && codeUnit <= 0x5A) {
+    return codeUnit - 0x41;
+  }
+  if (codeUnit >= 0x61 && codeUnit <= 0x7A) {
+    return codeUnit - 0x61 + 26;
+  }
+  if (codeUnit >= 0x30 && codeUnit <= 0x39) {
+    return codeUnit - 0x30 + 52;
+  }
+  if (codeUnit == 0x2B) {
+    return 62;
+  }
+  if (codeUnit == 0x2F) {
+    return 63;
+  }
+  return -1;
 }
 
 List<bool> _readBoolList(Object? value) {

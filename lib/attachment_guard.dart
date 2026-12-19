@@ -4,9 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'attachment_fs_stub.dart' if (dart.library.io) 'attachment_fs_io.dart';
+import 'hanassik_store.dart';
 
 final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:/');
-final RegExp _controlChars = RegExp(r'[\x00-\x1F\x7F]');
+const int _maxEmptyStreamChunks = 1024;
 
 /// Normalizes an absolute filesystem path into a canonical forward-slash form.
 ///
@@ -123,48 +124,10 @@ int clearTemporaryDirectoryWithinRoot(String rootPath) {
   return fsClearDirectoryContentsWithinRoot(rootPath);
 }
 
-/// Extracts a safe display filename without path separators or control chars.
+/// Extracts a safe display filename without path separators, BiDi overrides,
+/// or control characters.
 String? sanitizeAttachmentFileName(String rawName, {int maxLength = 120}) {
-  if (maxLength <= 0) {
-    return null;
-  }
-
-  final stripped = rawName.replaceAll(_controlChars, '').trim();
-  if (stripped.isEmpty) {
-    return null;
-  }
-
-  final segments = stripped
-      .split(RegExp(r'[/\\]+'))
-      .map((segment) => segment.trim())
-      .where((segment) => segment.isNotEmpty)
-      .toList();
-  if (segments.isEmpty) {
-    return null;
-  }
-
-  var baseName = segments.last;
-  if (baseName.length > maxLength) {
-    baseName = _truncateUtf16Safe(baseName, maxLength).trimRight();
-  }
-  if (baseName.isEmpty || baseName == '.' || baseName == '..') {
-    return null;
-  }
-  return baseName;
-}
-
-String _truncateUtf16Safe(String value, int maxLength) {
-  if (value.length <= maxLength) {
-    return value;
-  }
-  var end = maxLength;
-  if (end > 0) {
-    final lastUnit = value.codeUnitAt(end - 1);
-    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
-      end--;
-    }
-  }
-  return value.substring(0, end);
+  return HanassikStore.sanitizeAttachmentName(rawName, maxLength: maxLength);
 }
 
 /// Reads at most [maxBytes] from [stream], cancelling immediately on overflow.
@@ -177,8 +140,13 @@ Future<Uint8List?> readBoundedStream(
   }
 
   final builder = BytesBuilder(copy: false);
+  var emptyChunks = 0;
   await for (final chunk in stream) {
     if (chunk.isEmpty) {
+      emptyChunks++;
+      if (emptyChunks > _maxEmptyStreamChunks) {
+        return null;
+      }
       continue;
     }
     if (chunk.length > maxBytes || builder.length + chunk.length > maxBytes) {

@@ -1,5 +1,6 @@
 import 'dart:convert';
-import 'dart:math';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -10,6 +11,20 @@ import 'attachment_guard.dart';
 import 'hanassik_store.dart';
 import 'models.dart';
 
+@visibleForTesting
+bool isDecodedPreviewWithinBounds(int width, int height) {
+  if (width <= 0 || height <= 0) {
+    return false;
+  }
+  final fitsNormal = width <= HanassikStore.maxPreviewWidth &&
+      height <= HanassikStore.maxPreviewHeight;
+  final fitsRotated = width <= HanassikStore.maxPreviewHeight &&
+      height <= HanassikStore.maxPreviewWidth;
+  return (fitsNormal || fitsRotated) &&
+      width * height <=
+          HanassikStore.maxPreviewWidth * HanassikStore.maxPreviewHeight;
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -18,7 +33,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  late final Future<HanassikStore> _storeFuture;
+  late Future<HanassikStore> _storeFuture;
 
   @override
   void initState() {
@@ -26,16 +41,31 @@ class _HomeScreenState extends State<HomeScreen> {
     _storeFuture = HanassikStore.load();
   }
 
+  void _reloadStore() {
+    setState(() {
+      _storeFuture = HanassikStore.load();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<HanassikStore>(
       future: _storeFuture,
       builder: (context, snapshot) {
-        if (snapshot.hasError) {
+        if (snapshot.connectionState != ConnectionState.done) {
           return const SafeArea(
             bottom: false,
             child: Scaffold(
-              body: LoadErrorState(),
+              body: Center(child: CircularProgressIndicator()),
+            ),
+          );
+        }
+
+        if (snapshot.hasError) {
+          return SafeArea(
+            bottom: false,
+            child: Scaffold(
+              body: LoadErrorState(onRetry: _reloadStore),
             ),
           );
         }
@@ -59,14 +89,18 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 class LoadErrorState extends StatelessWidget {
-  const LoadErrorState({super.key});
+  const LoadErrorState({super.key, this.onRetry});
+
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
-    return const EmptyState(
+    return EmptyState(
       icon: Icons.error_outline,
       title: '데이터를 불러오지 못했습니다',
-      message: '브라우저 저장소를 확인한 뒤 앱을 다시 열어주세요.',
+      message: '저장소를 확인한 뒤 다시 시도해주세요.',
+      actionLabel: onRetry == null ? null : '다시 시도',
+      onAction: onRetry,
     );
   }
 }
@@ -184,6 +218,7 @@ class _RunsViewState extends State<RunsView> {
         title: '진행 중인 업무가 없습니다',
         message: '템플릿 탭에서 반복 업무를 시작하면 체크리스트가 만들어집니다.',
         actionLabel: '템플릿 보기',
+        hasFab: true,
       );
     }
 
@@ -205,7 +240,12 @@ class _RunsViewState extends State<RunsView> {
         totalStepCount == 0 ? 0.0 : completedStepCount / totalStepCount;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        16 + MediaQuery.paddingOf(context).bottom,
+      ),
       children: [
         RunsSummary(
           activeCount: activeCount,
@@ -241,6 +281,9 @@ class _RunsViewState extends State<RunsView> {
                 onToggle: (index, value) =>
                     _toggleRunStep(context, run, index, value),
                 onEditDetails: () => _editRunDetails(context, run),
+                onDelete: () async {
+                  await _confirmAndDeleteRun(context, run);
+                },
                 onAddAttachments: () => _addAttachments(context, run),
                 onRemoveAttachment: (attachment) =>
                     _removeAttachment(context, run, attachment),
@@ -249,20 +292,26 @@ class _RunsViewState extends State<RunsView> {
           ),
         if (doneRuns.isNotEmpty) ...[
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
+          SizedBox(
+            width: double.infinity,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
                   '완료된 업무 ${doneRuns.length}개',
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
-              ),
-              TextButton.icon(
-                onPressed: () => _deleteCompletedRuns(context, doneRuns.length),
-                icon: const Icon(Icons.delete_sweep_outlined),
-                label: const Text('완료 기록 정리'),
-              ),
-            ],
+                TextButton.icon(
+                  onPressed: () =>
+                      _deleteCompletedRuns(context, doneRuns.length),
+                  icon: const Icon(Icons.delete_sweep_outlined),
+                  label: const Text('완료 기록 정리'),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 12),
           for (final run in doneRuns)
@@ -286,6 +335,9 @@ class _RunsViewState extends State<RunsView> {
                   run: run,
                   onToggle: (index, value) =>
                       _toggleRunStep(context, run, index, value),
+                  onDelete: () async {
+                    await _confirmAndDeleteRun(context, run);
+                  },
                   onAddAttachments: () => _addAttachments(context, run),
                   onRemoveAttachment: (attachment) =>
                       _removeAttachment(context, run, attachment),
@@ -309,6 +361,9 @@ class _RunsViewState extends State<RunsView> {
 
     try {
       await store.deleteRun(run.id);
+      if (run.attachments.isNotEmpty) {
+        await _clearPickerTemporaryFiles();
+      }
       return true;
     } on Object {
       if (context.mounted) {
@@ -368,14 +423,22 @@ class _RunsViewState extends State<RunsView> {
     }
 
     try {
+      final hadAttachments = store.runs.any(
+        (run) => run.isDone && run.attachments.isNotEmpty,
+      );
       final deletedCount = await store.deleteCompletedRuns();
+      if (hadAttachments && deletedCount > 0) {
+        await _clearPickerTemporaryFiles();
+      }
       if (!context.mounted || deletedCount == 0) {
         return;
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('완료된 업무 $deletedCount개를 삭제했습니다.')),
-      );
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(content: Text('완료된 업무 $deletedCount개를 삭제했습니다.')),
+        );
     } on Object {
       if (context.mounted) {
         _showError(context, '완료된 업무를 삭제하지 못했습니다.');
@@ -403,7 +466,6 @@ class _RunsViewState extends State<RunsView> {
 
     _isPickingAttachments = true;
     final pickedPaths = <String>[];
-    String? appCacheDir;
     String? pickerCacheDir;
 
     try {
@@ -422,14 +484,14 @@ class _RunsViewState extends State<RunsView> {
       }
 
       for (final file in files) {
-        final path = file.path;
+        final extracted = _extractPickedFilePath(file);
+        final path = extracted.path;
         if (path != null && path.isNotEmpty) {
           pickedPaths.add(path);
         }
       }
 
       if (pickedPaths.isNotEmpty) {
-        appCacheDir = await PickerCacheBridge.getAppCacheDir();
         pickerCacheDir = await PickerCacheBridge.getPickerCacheDir();
       }
 
@@ -453,22 +515,34 @@ class _RunsViewState extends State<RunsView> {
       }
 
       var remainingEncodedBudget = store.remainingAttachmentEncodedBytes;
+      var remainingImagePixels = HanassikStore.maxImagePixelsPerRun -
+          HanassikStore.runImagePixelCount(currentRun.attachments);
       final attachments = <WorkAttachment>[];
       var skippedCount = 0;
       var hadReadError = false;
-      for (final file in files) {
+      final enforceAndroidPickerBoundary =
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      for (final file in files.take(HanassikStore.maxRawAttachmentsPerEntry)) {
         if (attachments.length >= remainingSlots) {
           skippedCount++;
           continue;
         }
-
-        final filePath = file.path;
-        if (pickerCacheDir != null &&
-            filePath != null &&
-            filePath.isNotEmpty &&
-            !isFilePathWithinDirectory(pickerCacheDir, filePath)) {
+        final extracted = _extractPickedFilePath(file);
+        if (extracted.isInvalid) {
           skippedCount++;
           continue;
+        }
+        final filePath = extracted.path;
+        if (filePath != null && filePath.isNotEmpty) {
+          if (pickerCacheDir != null) {
+            if (!isFilePathWithinDirectory(pickerCacheDir, filePath)) {
+              skippedCount++;
+              continue;
+            }
+          } else if (enforceAndroidPickerBoundary) {
+            skippedCount++;
+            continue;
+          }
         }
 
         final sanitizedName = sanitizeAttachmentFileName(
@@ -481,7 +555,7 @@ class _RunsViewState extends State<RunsView> {
         }
 
         final maxRawBytesByBudget = (remainingEncodedBudget ~/ 4) * 3;
-        final maxBytesForFile = min(
+        final maxBytesForFile = math.min(
           HanassikStore.maxAttachmentBytes,
           maxRawBytesByBudget,
         );
@@ -519,21 +593,41 @@ class _RunsViewState extends State<RunsView> {
           continue;
         }
 
+        final inspection = HanassikStore.inspectImageBytes(bytes);
+        final String? mimeType;
+        if (inspection.isRecognizedImage) {
+          if (!inspection.isValid ||
+              inspection.totalPixels > remainingImagePixels) {
+            skippedCount++;
+            continue;
+          }
+          mimeType = inspection.mimeType;
+        } else {
+          mimeType = HanassikStore.detectNonImageMimeType(sanitizedName, bytes);
+        }
+
         final encoded = base64Encode(bytes);
         if (encoded.length > remainingEncodedBudget) {
           skippedCount++;
           continue;
         }
         remainingEncodedBudget -= encoded.length;
+        if (inspection.isRecognizedImage) {
+          remainingImagePixels -= inspection.totalPixels;
+        }
 
         attachments.add(
           WorkAttachment(
-            id: HanassikStore.createAttachmentId(),
+            id: HanassikStore.newId(),
             name: sanitizedName,
             dataBase64: encoded,
-            mimeType: _guessMimeType(sanitizedName),
+            mimeType: mimeType,
           ),
         );
+      }
+
+      if (files.length > HanassikStore.maxRawAttachmentsPerEntry) {
+        skippedCount += files.length - HanassikStore.maxRawAttachmentsPerEntry;
       }
 
       if (attachments.isEmpty && hadReadError) {
@@ -567,7 +661,6 @@ class _RunsViewState extends State<RunsView> {
       try {
         await _cleanupPickerTemporaryFiles(
           pickedPaths: pickedPaths,
-          appCacheDir: appCacheDir,
           pickerCacheDir: pickerCacheDir,
         );
       } finally {
@@ -576,16 +669,24 @@ class _RunsViewState extends State<RunsView> {
     }
   }
 
+  static ({String? path, bool isInvalid}) _extractPickedFilePath(
+    PlatformFile file,
+  ) {
+    try {
+      return (path: file.path, isInvalid: false);
+    } on Object {
+      return (path: null, isInvalid: true);
+    }
+  }
+
   Future<void> _cleanupPickerTemporaryFiles({
     required List<String> pickedPaths,
-    required String? appCacheDir,
     required String? pickerCacheDir,
   }) async {
     final shouldClearPlatformCache = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
             defaultTargetPlatform == TargetPlatform.iOS);
-    final cleanupRoot = appCacheDir ?? pickerCacheDir;
-    if (!shouldClearPlatformCache && cleanupRoot == null) {
+    if (!shouldClearPlatformCache && pickerCacheDir == null) {
       return;
     }
 
@@ -599,17 +700,17 @@ class _RunsViewState extends State<RunsView> {
       }
     }
 
-    if (cleanupRoot != null) {
+    if (pickerCacheDir != null) {
       for (final path in pickedPaths) {
         deleteTemporaryFileWithinRoot(
-          cleanupRoot,
+          pickerCacheDir,
           path,
           pruneEmptyParentWithinRoot: pickerCacheDir,
         );
       }
     }
 
-    if (cleanupRoot != null || !platformCleared) {
+    if (pickerCacheDir != null || !platformCleared) {
       try {
         await PickerCacheBridge.clearPickerCache();
       } on Object {
@@ -623,12 +724,15 @@ class _RunsViewState extends State<RunsView> {
     WorkRun run,
     WorkAttachment attachment,
   ) async {
-    if (!_removingAttachmentIds.add(attachment.id)) {
+    final removalKey = '${run.id}:${attachment.id}';
+    if (!_removingAttachmentIds.add(removalKey)) {
       return;
     }
     try {
       final removed = await store.removeAttachment(run.id, attachment.id);
-      if (context.mounted && !removed) {
+      if (removed) {
+        await _clearPickerTemporaryFiles();
+      } else if (context.mounted) {
         _showError(context, '첨부파일을 삭제하지 못했습니다.');
       }
     } on Object {
@@ -636,7 +740,7 @@ class _RunsViewState extends State<RunsView> {
         _showError(context, '첨부파일을 삭제하지 못했습니다.');
       }
     } finally {
-      _removingAttachmentIds.remove(attachment.id);
+      _removingAttachmentIds.remove(removalKey);
     }
   }
 }
@@ -675,7 +779,11 @@ class RunsSummary extends StatelessWidget {
             style: Theme.of(context).textTheme.titleMedium,
           ),
           const SizedBox(height: 12),
-          LinearProgressIndicator(value: progress),
+          LinearProgressIndicator(
+            value: progress,
+            semanticsLabel: '전체 진행률',
+            semanticsValue: '${(progress * 100).round()}%',
+          ),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -745,6 +853,7 @@ class RunCard extends StatelessWidget {
     required this.onAddAttachments,
     required this.onRemoveAttachment,
     this.onEditDetails,
+    this.onDelete,
   });
 
   final WorkRun run;
@@ -752,6 +861,7 @@ class RunCard extends StatelessWidget {
   final Future<void> Function() onAddAttachments;
   final Future<void> Function(WorkAttachment attachment) onRemoveAttachment;
   final Future<void> Function()? onEditDetails;
+  final Future<void> Function()? onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -797,12 +907,26 @@ class RunCard extends StatelessWidget {
                 if (run.isDone)
                   Padding(
                     padding: const EdgeInsets.only(right: 4),
-                    child: Icon(Icons.check_circle, color: colorScheme.primary),
+                    child: Icon(
+                      Icons.check_circle,
+                      color: colorScheme.primary,
+                      semanticLabel: '완료',
+                    ),
+                  ),
+                if (onDelete != null)
+                  IconButton(
+                    tooltip: '삭제',
+                    onPressed: onDelete,
+                    icon: const Icon(Icons.delete_outline),
                   ),
               ],
             ),
             const SizedBox(height: 10),
-            LinearProgressIndicator(value: run.progress),
+            LinearProgressIndicator(
+              value: run.progress,
+              semanticsLabel: '업무 진행률',
+              semanticsValue: '${(run.progress * 100).round()}%',
+            ),
             const SizedBox(height: 8),
             Text('${run.completedCount}/${run.steps.length} 완료'),
             if (run.note.isNotEmpty) ...[
@@ -883,6 +1007,7 @@ class AttachmentsSection extends StatelessWidget {
             children: [
               for (final attachment in attachments)
                 AttachmentTile(
+                  key: ValueKey('attachment_${attachment.id}'),
                   attachment: attachment,
                   onRemove: () => onRemove(attachment),
                 ),
@@ -894,7 +1019,7 @@ class AttachmentsSection extends StatelessWidget {
   }
 }
 
-class AttachmentTile extends StatelessWidget {
+class AttachmentTile extends StatefulWidget {
   const AttachmentTile({
     super.key,
     required this.attachment,
@@ -903,6 +1028,147 @@ class AttachmentTile extends StatelessWidget {
 
   final WorkAttachment attachment;
   final Future<void> Function() onRemove;
+
+  @override
+  State<AttachmentTile> createState() => _AttachmentTileState();
+}
+
+class _AttachmentTileState extends State<AttachmentTile> {
+  static final List<Future<void> Function()> _pendingDecodes = [];
+  static bool _isDecoding = false;
+  ui.Image? _preview;
+  int _generation = 0;
+  Future<void> Function()? _queuedDecode;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPreview();
+  }
+
+  @override
+  void didUpdateWidget(AttachmentTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.id != widget.attachment.id ||
+        oldWidget.attachment.dataBase64 != widget.attachment.dataBase64 ||
+        oldWidget.attachment.mimeType != widget.attachment.mimeType) {
+      _cancelQueuedDecode();
+      _preview?.dispose();
+      _preview = null;
+      _loadPreview();
+    }
+  }
+
+  void _cancelQueuedDecode() {
+    final queued = _queuedDecode;
+    if (queued != null) {
+      _pendingDecodes.remove(queued);
+      _queuedDecode = null;
+    }
+  }
+
+  static Future<void> _drainDecodeQueue() async {
+    if (_isDecoding) {
+      return;
+    }
+    _isDecoding = true;
+    try {
+      while (_pendingDecodes.isNotEmpty) {
+        final task = _pendingDecodes.removeAt(0);
+        try {
+          await task();
+        } catch (_) {
+          // Keep draining remaining previews if one fails unexpectedly.
+        }
+      }
+    } finally {
+      _isDecoding = false;
+    }
+  }
+
+  void _loadPreview() {
+    _cancelQueuedDecode();
+    final generation = ++_generation;
+    if (!widget.attachment.isImage) {
+      return;
+    }
+    final attachment = widget.attachment;
+    late final Future<void> Function() task;
+    task = () async {
+      if (_queuedDecode == task) {
+        _queuedDecode = null;
+      }
+      if (!mounted || generation != _generation) {
+        return;
+      }
+      ui.ImmutableBuffer? buffer;
+      ui.ImageDescriptor? descriptor;
+      ui.Codec? codec;
+      try {
+        final bytes =
+            HanassikStore.tryDecodeAttachmentBase64(attachment.dataBase64);
+        if (bytes == null) {
+          return;
+        }
+        final inspection = HanassikStore.inspectImageBytes(bytes);
+        if (!inspection.isValid) {
+          return;
+        }
+        buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+        descriptor = await ui.ImageDescriptor.encoded(buffer);
+        final width = kIsWeb ? inspection.width : descriptor.width;
+        final height = kIsWeb ? inspection.height : descriptor.height;
+        if (width <= 0 ||
+            height <= 0 ||
+            width > HanassikStore.maxImageDimension ||
+            height > HanassikStore.maxImageDimension ||
+            width * height > HanassikStore.maxImagePixels) {
+          return;
+        }
+        final scale = math.min(
+          1.0,
+          math.min(
+            HanassikStore.maxPreviewWidth / width,
+            HanassikStore.maxPreviewHeight / height,
+          ),
+        );
+        codec = await descriptor.instantiateCodec(
+          targetWidth: math.max(1, (width * scale).round()),
+          targetHeight: math.max(1, (height * scale).round()),
+        );
+        final frameCount = math.max(1, codec.frameCount);
+        if (frameCount > HanassikStore.maxImageFrames ||
+            width * height * frameCount > HanassikStore.maxImagePixels) {
+          return;
+        }
+        final image = (await codec.getNextFrame()).image;
+        if (!mounted ||
+            generation != _generation ||
+            !isDecodedPreviewWithinBounds(image.width, image.height)) {
+          image.dispose();
+        } else {
+          setState(() => _preview = image);
+        }
+      } catch (_) {
+        // Leave the attachment removable if its preview cannot be decoded.
+      } finally {
+        codec?.dispose();
+        descriptor?.dispose();
+        buffer?.dispose();
+      }
+    };
+    _queuedDecode = task;
+    _pendingDecodes.add(task);
+    _drainDecodeQueue();
+  }
+
+  @override
+  void dispose() {
+    _cancelQueuedDecode();
+    _generation++;
+    _preview?.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -922,22 +1188,14 @@ class AttachmentTile extends StatelessWidget {
           SizedBox(
             height: 86,
             width: double.infinity,
-            child: attachment.isImage
-                ? Image(
-                    image: ResizeImage(
-                      MemoryImage(attachment.bytes),
-                      width: 396,
-                      height: 258,
-                      policy: ResizeImagePolicy.fit,
-                    ),
-                    fit: BoxFit.cover,
-                    errorBuilder: (context, _, __) =>
-                        const Icon(Icons.broken_image_outlined),
-                  )
+            child: _preview != null
+                ? RawImage(image: _preview, fit: BoxFit.cover)
                 : ColoredBox(
                     color: colorScheme.surfaceContainerHighest,
-                    child: const Center(
-                      child: Icon(Icons.insert_drive_file_outlined),
+                    child: Center(
+                      child: Icon(widget.attachment.isImage
+                          ? Icons.image_outlined
+                          : Icons.insert_drive_file_outlined),
                     ),
                   ),
           ),
@@ -947,7 +1205,7 @@ class AttachmentTile extends StatelessWidget {
               children: [
                 Expanded(
                   child: Text(
-                    attachment.name,
+                    widget.attachment.name,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall,
@@ -955,7 +1213,7 @@ class AttachmentTile extends StatelessWidget {
                 ),
                 IconButton(
                   tooltip: '첨부파일 삭제',
-                  onPressed: onRemove,
+                  onPressed: widget.onRemove,
                   icon: const Icon(Icons.close),
                   iconSize: 18,
                   constraints: const BoxConstraints(
@@ -1046,11 +1304,17 @@ class TemplatesView extends StatelessWidget {
         icon: Icons.library_add_outlined,
         title: '저장된 템플릿이 없습니다',
         message: '반복되는 업무 순서를 템플릿으로 먼저 저장하세요.',
+        hasFab: true,
       );
     }
 
     return ListView.builder(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        16,
+        16,
+        96 + MediaQuery.paddingOf(context).bottom,
+      ),
       itemCount: store.templates.length,
       itemBuilder: (context, index) {
         final template = store.templates[index];
@@ -1090,6 +1354,12 @@ class TemplatesView extends StatelessWidget {
                           tooltip: '수정',
                           onPressed: () => _editTemplate(context, template),
                           icon: const Icon(Icons.edit_outlined),
+                        ),
+                        IconButton(
+                          tooltip: '삭제',
+                          onPressed: () =>
+                              _confirmAndDeleteTemplate(context, template),
+                          icon: const Icon(Icons.delete_outline),
                         ),
                       ],
                     ),
@@ -1160,9 +1430,11 @@ class TemplatesView extends StatelessWidget {
     }
 
     DefaultTabController.of(context).animateTo(0);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('"${startedRun.title}" 업무를 시작했습니다.')),
-    );
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(content: Text('"${startedRun.title}" 업무를 시작했습니다.')),
+      );
   }
 
   Future<void> _editTemplate(
@@ -1311,7 +1583,10 @@ class _RunDetailsSheetState extends State<RunDetailsSheet> {
                 maxLength: HanassikStore.maxTitleLength,
                 textInputAction: TextInputAction.next,
                 validator: (value) {
-                  final text = value?.trim() ?? '';
+                  final text = HanassikStore.sanitizeSingleLineText(
+                    value ?? '',
+                    maxLength: HanassikStore.maxTitleLength + 1,
+                  );
                   if (text.isEmpty) {
                     return '업무 제목을 입력하세요.';
                   }
@@ -1364,7 +1639,10 @@ class _RunDetailsSheetState extends State<RunDetailsSheet> {
       _isSaving = true;
     });
 
-    final title = _titleController.text.trim();
+    final title = HanassikStore.sanitizeSingleLineText(
+      _titleController.text,
+      maxLength: HanassikStore.maxTitleLength,
+    );
     final note = _noteController.text.trim();
     var didPop = false;
     try {
@@ -1475,6 +1753,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
             scrollController: _scrollController,
             buildDefaultDragHandles: false,
             onReorderItem: (oldIndex, newIndex) {
+              if (_isSaving) {
+                return;
+              }
               setState(() {
                 final item = _stepControllers.removeAt(oldIndex);
                 _stepControllers.insert(newIndex, item);
@@ -1495,7 +1776,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                   maxLength: HanassikStore.maxTitleLength,
                   textInputAction: TextInputAction.next,
                   validator: (value) {
-                    final text = value?.trim() ?? '';
+                    final text = HanassikStore.sanitizeSingleLineText(
+                      value ?? '',
+                      maxLength: HanassikStore.maxTitleLength + 1,
+                    );
                     if (text.isEmpty) {
                       return '템플릿 이름을 입력하세요.';
                     }
@@ -1523,8 +1807,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                     ),
                   ),
                 TextButton.icon(
-                  onPressed: _stepControllers.length >=
-                          HanassikStore.maxStepsPerTemplate
+                  onPressed: _isSaving ||
+                          _stepControllers.length >=
+                              HanassikStore.maxStepsPerTemplate
                       ? null
                       : _addStep,
                   icon: const Icon(Icons.add),
@@ -1550,9 +1835,14 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                     children: [
                       ReorderableDragStartListener(
                         index: index,
-                        child: const Padding(
-                          padding: EdgeInsets.only(top: 16, right: 8),
-                          child: Icon(Icons.drag_indicator, color: Colors.grey),
+                        enabled: !_isSaving,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 16, right: 8),
+                          child: Icon(
+                            Icons.drag_indicator,
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
                         ),
                       ),
                       Expanded(
@@ -1567,7 +1857,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                               ? TextInputAction.done
                               : TextInputAction.next,
                           validator: (value) {
-                            final text = value?.trim() ?? '';
+                            final text = HanassikStore.sanitizeSingleLineText(
+                              value ?? '',
+                              maxLength: HanassikStore.maxStepLength + 1,
+                            );
                             if (text.length > HanassikStore.maxStepLength) {
                               return '체크 항목은 ${HanassikStore.maxStepLength}자까지 입력할 수 있습니다.';
                             }
@@ -1580,7 +1873,9 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
                           padding: const EdgeInsets.only(left: 8, top: 4),
                           child: IconButton(
                             tooltip: '항목 삭제',
-                            onPressed: () => _removeStep(index),
+                            onPressed: _isSaving || _stepControllers.length <= 1
+                                ? null
+                                : () => _removeStep(index),
                             icon: const Icon(Icons.remove_circle_outline),
                           ),
                         ),
@@ -1600,12 +1895,19 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
     }
 
     final formValid = _formKey.currentState!.validate();
-    final title = _titleController.text.trim();
-    final isTitleInvalid =
-        title.isEmpty || title.length > HanassikStore.maxTitleLength;
+    final validatedTitle = HanassikStore.sanitizeSingleLineText(
+      _titleController.text,
+      maxLength: HanassikStore.maxTitleLength + 1,
+    );
+    final isTitleInvalid = validatedTitle.isEmpty ||
+        validatedTitle.length > HanassikStore.maxTitleLength;
     final hasOverlongStep = _stepControllers.any(
       (controller) =>
-          controller.text.trim().length > HanassikStore.maxStepLength,
+          HanassikStore.sanitizeSingleLineText(
+            controller.text,
+            maxLength: HanassikStore.maxStepLength + 1,
+          ).length >
+          HanassikStore.maxStepLength,
     );
 
     if (!formValid || isTitleInvalid || hasOverlongStep) {
@@ -1626,8 +1928,17 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
       return;
     }
 
+    final title = HanassikStore.sanitizeSingleLineText(
+      _titleController.text,
+      maxLength: HanassikStore.maxTitleLength,
+    );
     final steps = _stepControllers
-        .map((controller) => controller.text.trim())
+        .map(
+          (controller) => HanassikStore.sanitizeSingleLineText(
+            controller.text,
+            maxLength: HanassikStore.maxStepLength,
+          ),
+        )
         .where((text) => text.isNotEmpty)
         .toList();
     if (steps.isEmpty) {
@@ -1685,7 +1996,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
   }
 
   void _addStep() {
-    if (_stepControllers.length >= HanassikStore.maxStepsPerTemplate) {
+    if (_isSaving ||
+        _stepControllers.length >= HanassikStore.maxStepsPerTemplate) {
       return;
     }
 
@@ -1696,7 +2008,8 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
   }
 
   void _removeStep(int index) {
-    if (_stepControllers.length == 1 ||
+    if (_isSaving ||
+        _stepControllers.length == 1 ||
         index < 0 ||
         index >= _stepControllers.length) {
       return;
@@ -1721,7 +2034,10 @@ class _AddTemplateSheetState extends State<AddTemplateSheet> {
     }
 
     final hasStep = _stepControllers.any(
-      (controller) => controller.text.trim().isNotEmpty,
+      (controller) => HanassikStore.sanitizeSingleLineText(
+        controller.text,
+        maxLength: HanassikStore.maxStepLength,
+      ).isNotEmpty,
     );
     if (!hasStep) {
       return;
@@ -1740,18 +2056,27 @@ class EmptyState extends StatelessWidget {
     required this.title,
     required this.message,
     this.actionLabel,
+    this.onAction,
+    this.hasFab = false,
   });
 
   final IconData icon;
   final String title;
   final String message;
   final String? actionLabel;
+  final VoidCallback? onAction;
+  final bool hasFab;
 
   @override
   Widget build(BuildContext context) {
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: EdgeInsets.fromLTRB(
+          24,
+          24,
+          24,
+          (hasFab ? 96 : 24) + MediaQuery.paddingOf(context).bottom,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1767,7 +2092,8 @@ class EmptyState extends StatelessWidget {
             if (actionLabel != null) ...[
               const SizedBox(height: 16),
               FilledButton(
-                onPressed: () => DefaultTabController.of(context).animateTo(1),
+                onPressed: onAction ??
+                    () => DefaultTabController.of(context).animateTo(1),
                 child: Text(actionLabel!),
               ),
             ],
@@ -1829,22 +2155,22 @@ String _formatDateTime(DateTime value) {
       '${twoDigits(value.hour)}:${twoDigits(value.minute)}';
 }
 
-String? _guessMimeType(String fileName) {
-  final dotIndex = fileName.lastIndexOf('.');
-  if (dotIndex <= 0 || dotIndex == fileName.length - 1) {
-    return null;
+Future<void> _clearPickerTemporaryFiles() async {
+  if (kIsWeb ||
+      (defaultTargetPlatform != TargetPlatform.android &&
+          defaultTargetPlatform != TargetPlatform.iOS)) {
+    return;
   }
-  final extension = fileName.substring(dotIndex + 1).toLowerCase();
-  return switch (extension) {
-    'jpg' || 'jpeg' => 'image/jpeg',
-    'png' => 'image/png',
-    'gif' => 'image/gif',
-    'webp' => 'image/webp',
-    'bmp' => 'image/bmp',
-    'heic' => 'image/heic',
-    'pdf' => 'application/pdf',
-    'txt' => 'text/plain',
-    'csv' => 'text/csv',
-    _ => null,
-  };
+  try {
+    await FilePicker.clearTemporaryFiles();
+  } on Object {
+    // The operating system can still evict the temporary cache.
+  }
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await PickerCacheBridge.clearPickerCache();
+    } on Object {
+      // The operating system can still evict the temporary cache.
+    }
+  }
 }

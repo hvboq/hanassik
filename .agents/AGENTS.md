@@ -23,9 +23,16 @@ structure, commands, or product constraints change.
 - State is owned by `HanassikStore`, a `ChangeNotifier` in
   `lib/hanassik_store.dart`.
 - Data objects live in `lib/models.dart`.
+- Attachment filename sanitization, bounded stream reading, path-boundary
+  checks, and Android picker-cache MethodChannel bridging live in
+  `lib/attachment_guard.dart`, `lib/attachment_fs_io.dart`, and
+  `lib/attachment_fs_stub.dart`.
 - The app shell, tabs, sheets, cards, and interaction handlers live in
   `lib/home_screen.dart`.
 - Theme setup lives in `lib/main.dart`.
+- Android native picker-cache bridge (`com.hanassik.hanassik/picker_cache`)
+  lives in `android/app/src/main/kotlin/com/hanassik/hanassik/MainActivity.kt`
+  and offloads filesystem operations to a single-threaded background executor.
 
 ## Current Feature Map
 
@@ -47,9 +54,26 @@ structure, commands, or product constraints change.
   - Current limits are defined in `HanassikStore`:
     - `maxAttachmentsPerRun = 5`
     - `maxAttachmentBytes = 2 * 1024 * 1024`
+    - `maxTotalAttachmentEncodedBytes = 4 * ((20 * 1024 * 1024 + 2) ~/ 3)`
     - `maxAttachmentNameLength = 120`
-  - The UI uses `file_picker` with in-memory bytes. Images are previewed with
-    `Image.memory`; other files render as file tiles.
+    - `maxTitleLength = 80`, `maxStepLength = 160`, `maxRunNoteLength = 1000`
+    - `maxStepsPerTemplate = 20`, `maxSavedTemplates = 100`, `maxSavedRuns = 100`
+    - Image/animation limits: `maxImageDimension = 4096`, `maxImagePixels = 16000000`, `maxImagePixelsPerRun = 32000000`, `maxImageFrames = 60`, `maxImageDurationMs = 15000`, `maxPreviewWidth = 396`, `maxPreviewHeight = 258`
+    - Storage payload budgets: `maxTemplatesWriteBytes = 2 MiB`, `maxRunsWriteBytes = 32 MiB`, `maxWebTotalStorageBytes = 4 MiB`, `maxNativeTotalStorageBytes = 34 MiB`
+  - The UI uses `FilePicker.pickFiles()` with bounded stream reading
+    (`readBoundedStream`), Android fail-closed picker-cache path boundary checks
+    (`PickerCacheBridge`), and temporary cache cleanup on mobile (via
+    `MainActivity.kt` off the UI thread).
+  - Image MIME types are verified via magic bytes/headers (`inspectImageBytes`
+    for PNG/JPEG/GIF/WebP/BMP; genuine legacy ISO BMFF `image/heic` records
+    downgrade to `mimeType: null` on load to preserve existing files).
+  - Images render bounded still previews via a serialized
+    `ui.ImageDescriptor.encoded` + `RawImage` decode queue (on web, dimensions
+    come from `ImageHeaderInspection` because `ImageDescriptor.width`/`height`
+    throw `UnsupportedError`, and `web/index.html` CSP permits `connect-src blob:`
+    for `file_picker` reads). Decoded preview checks accept EXIF-rotated
+    dimensions via `isDecodedPreviewWithinBounds`. Non-image files render as
+    file tiles.
 
 ## Storage and Recovery Rules
 
@@ -64,9 +88,13 @@ structure, commands, or product constraints change.
   `recoveredFromStorage` notice behavior.
 - Keep limits centralized in `HanassikStore`; do not scatter magic numbers in
   widgets or tests.
-- Android backup is disabled in `android/app/src/main/AndroidManifest.xml`.
-  Do not re-enable it casually because local data may include customer workflow
-  details or attachment content.
+- Android cloud backup, device-to-device data extraction, and cleartext traffic
+  are disabled in `android/app/src/main/AndroidManifest.xml`,
+  `android/app/src/main/res/xml/full_backup_content.xml`,
+  `android/app/src/main/res/xml/data_extraction_rules.xml`, and
+  `android/app/src/main/res/xml/network_security_config.xml`.
+  Do not re-enable them casually because local data may include customer
+  workflow details or attachment content.
 
 ## UI and UX Constraints
 
@@ -132,10 +160,20 @@ flutter test
 
 ## Testing Notes
 
-- `test/store_test.dart` covers storage recovery, limits, run completion, and
+- Keep `ListView` / `EmptyState` bottom padding clear of the `FloatingActionButton`
+  and `MediaQuery.paddingOf(context).bottom`, and keep explicit accessible
+  `Icons.delete_outline` actions alongside swipe-to-delete.
+- Keep `// ignore: deprecated_member_use` above `package:flutter/material.dart`
+  imports while Flutter 3.50 flags Material import deprecation.
+- `test/attachment_guard_test.dart` covers path-boundary checks, symlink/junction
+  traversal guards, temp-cache cleanup, `readBoundedStream`, and
+  `PickerCacheBridge`.
+- `test/store_test.dart` covers storage recovery, budgets, limits, serialized
+  writes, legacy HEIC downgrade, WebP VP8X parsing, run completion, and
   attachment persistence/removal.
-- `test/widget_test.dart` covers template creation/editing, starting runs,
-  checklist progress, recovery notices, and deletion confirmation.
+- `test/widget_test.dart` covers template creation/editing/reordering, starting
+  runs, checklist progress, recovery/error notices, dark mode, small-screen
+  layout/FAB clearance, accessible delete buttons, and deletion confirmation.
 - SharedPreferences tests must call `SharedPreferences.setMockInitialValues`.
 - Widget tests rely on exact Korean strings. Update tests when copy changes.
 

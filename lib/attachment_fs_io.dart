@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import 'attachment_guard.dart';
 
+const int _maxSymlinkExpansions = 40;
+const int _maxCleanupDepth = 16;
+
 @visibleForTesting
 class AttachmentFsOps {
   const AttachmentFsOps({
@@ -53,7 +56,6 @@ bool get fsIsCaseSensitiveFileSystem => !Platform.isWindows;
 
 final RegExp _windowsDrivePrefix = RegExp(r'^[A-Za-z]:/');
 final RegExp _windowsDriveOnlyPrefix = RegExp(r'^[A-Za-z]:');
-const int _maxSymlinkExpansions = 40;
 
 class _LinkBudget {
   _LinkBudget(this.remaining);
@@ -145,7 +147,7 @@ String _resolveCanonicalPath(String rawPath, _LinkBudget budget) {
     current = resolvedEntity;
   }
 
-  return current;
+  return normalizeCanonicalPath(current);
 }
 
 String _resolveLink(
@@ -195,30 +197,39 @@ bool fsDeleteFileIfWithinDirectory(
   String targetPath, {
   String? pruneEmptyParentWithinRoot,
 }) {
-  if (rootPath.isEmpty || targetPath.isEmpty) {
+  if (rootPath.isEmpty ||
+      targetPath.isEmpty ||
+      rootPath.contains('\u0000') ||
+      targetPath.contains('\u0000')) {
     return false;
   }
 
-  final canonicalRoot = fsResolveCanonicalFileSystemPath(rootPath);
+  final trimmedRoot = _stripTrailingSlashes(rootPath);
+  if (trimmedRoot.isEmpty || _parseAbsolutePath(targetPath) == null) {
+    return false;
+  }
+  if (_fsOps.entityTypeSync(trimmedRoot, followLinks: false) !=
+      FileSystemEntityType.directory) {
+    return false;
+  }
+
+  final canonicalRoot = fsResolveCanonicalFileSystemPath(trimmedRoot);
   if (canonicalRoot.isEmpty) {
-    return false;
-  }
-
-  final canonicalTarget = fsResolveCanonicalFileSystemPath(targetPath);
-  if (canonicalTarget.isEmpty) {
-    return false;
-  }
-
-  if (!isPathWithinDirectory(
-    canonicalRoot,
-    canonicalTarget,
-    caseSensitive: fsIsCaseSensitiveFileSystem,
-  )) {
     return false;
   }
 
   final rawType = _fsOps.entityTypeSync(targetPath, followLinks: false);
   if (rawType != FileSystemEntityType.file) {
+    return false;
+  }
+
+  final canonicalTarget = fsResolveCanonicalFileSystemPath(targetPath);
+  if (canonicalTarget.isEmpty ||
+      !isPathWithinDirectory(
+        canonicalRoot,
+        canonicalTarget,
+        caseSensitive: fsIsCaseSensitiveFileSystem,
+      )) {
     return false;
   }
 
@@ -264,10 +275,19 @@ int fsClearDirectoryContentsWithinRoot(String rootPath) {
     return 0;
   }
 
-  return _deleteChildrenWithinRoot(canonicalRoot, rootDir);
+  return _deleteChildrenWithinRoot(canonicalRoot, canonicalRoot, rootDir, 0);
 }
 
-int _deleteChildrenWithinRoot(String canonicalRoot, Directory currentDir) {
+int _deleteChildrenWithinRoot(
+  String canonicalRoot,
+  String canonicalCurrent,
+  Directory currentDir,
+  int depth,
+) {
+  if (depth >= _maxCleanupDepth) {
+    return 0;
+  }
+
   List<FileSystemEntity> entries;
   try {
     entries = currentDir.listSync(followLinks: false);
@@ -282,18 +302,29 @@ int _deleteChildrenWithinRoot(String canonicalRoot, Directory currentDir) {
       continue;
     }
 
+    final entryName = _basename(entry.path.replaceAll('\\', '/'));
+    if (entryName.isEmpty || entryName == '.' || entryName == '..') {
+      continue;
+    }
+    final expectedCanonical = _joinPath(canonicalCurrent, entryName);
     final canonicalEntry = fsResolveCanonicalFileSystemPath(entry.path);
-    if (!isPathWithinDirectory(
-      canonicalRoot,
-      canonicalEntry,
-      caseSensitive: fsIsCaseSensitiveFileSystem,
-    )) {
+    if (canonicalEntry != expectedCanonical ||
+        !isPathWithinDirectory(
+          canonicalRoot,
+          canonicalEntry,
+          caseSensitive: fsIsCaseSensitiveFileSystem,
+        )) {
       continue;
     }
 
     if (type == FileSystemEntityType.directory) {
       final dir = Directory(canonicalEntry);
-      deleted += _deleteChildrenWithinRoot(canonicalRoot, dir);
+      deleted += _deleteChildrenWithinRoot(
+        canonicalRoot,
+        canonicalEntry,
+        dir,
+        depth + 1,
+      );
       try {
         dir.deleteSync();
         deleted++;
@@ -333,6 +364,11 @@ void _pruneEmptyParent(String canonicalTarget, String pruneRootPath) {
 
   final parentPath = _parentPath(canonicalTarget);
   if (parentPath == null) {
+    return;
+  }
+
+  if (_fsOps.entityTypeSync(parentPath, followLinks: false) !=
+      FileSystemEntityType.directory) {
     return;
   }
 
@@ -393,4 +429,12 @@ String? _parentPath(String normalizedPath) {
     return normalizedPath.substring(0, 3);
   }
   return normalizedPath.substring(0, slashIndex);
+}
+
+String _basename(String normalizedPath) {
+  final slashIndex = normalizedPath.lastIndexOf('/');
+  if (slashIndex < 0 || slashIndex == normalizedPath.length - 1) {
+    return '';
+  }
+  return normalizedPath.substring(slashIndex + 1);
 }
