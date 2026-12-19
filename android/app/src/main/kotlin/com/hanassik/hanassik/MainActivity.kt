@@ -1,33 +1,68 @@
 package com.hanassik.hanassik
 
+import android.os.Handler
+import android.os.Looper
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MainActivity : FlutterActivity() {
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PICKER_CACHE_CHANNEL,
         ).setMethodCallHandler { call, result ->
+            val appContext = applicationContext
             when (call.method) {
                 "getAppCacheDir" -> {
-                    result.success(
-                        runCatching { applicationContext.cacheDir.canonicalPath }.getOrNull(),
-                    )
+                    runOffMainThread(fallback = null, result = result) {
+                        runCatching { appContext.cacheDir.canonicalPath }.getOrNull()
+                    }
                 }
                 "getPickerCacheDir" -> {
-                    result.success(
-                        resolvePickerCacheDir(applicationContext.cacheDir)?.path,
-                    )
+                    runOffMainThread(fallback = null, result = result) {
+                        resolvePickerCacheDir(appContext.cacheDir)?.path
+                    }
                 }
                 "clearPickerCache" -> {
-                    result.success(clearPickerCache(applicationContext.cacheDir))
+                    runOffMainThread(fallback = false, result = result) {
+                        clearPickerCache(appContext.cacheDir)
+                    }
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    override fun onDestroy() {
+        ioExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun <T> runOffMainThread(
+        fallback: T,
+        result: MethodChannel.Result,
+        task: () -> T,
+    ) {
+        try {
+            ioExecutor.execute {
+                val value = try {
+                    task()
+                } catch (_: Exception) {
+                    fallback
+                }
+                mainHandler.post { result.success(value) }
+            }
+        } catch (_: RejectedExecutionException) {
+            mainHandler.post { result.success(fallback) }
         }
     }
 

@@ -122,8 +122,6 @@ class HanassikStore extends ChangeNotifier {
 
   static int encodedBase64Length(int byteLength) => 4 * ((byteLength + 2) ~/ 3);
 
-  static String createAttachmentId() => _newId();
-
   HanassikStore(
     this._preferences, {
     int? maxTotalStorageBytes,
@@ -1798,10 +1796,10 @@ class HanassikStore extends ChangeNotifier {
         final tag = data.getUint32(offset, Endian.big);
         final len = data.getUint32(offset + 4, Endian.little);
         final padded = len + (len & 1);
-        if (len > bytes.length - offset - 8 ||
-            padded > bytes.length - offset - 8) {
+        if (len > bytes.length - offset - 8) {
           return const ImageHeaderInspection.invalid(mime);
         }
+        final advance = padded <= bytes.length - offset - 8 ? padded : len;
         if (tag == 0x414E4D46) {
           // ANMF
           if (!isAnimated || len < 16) {
@@ -1873,7 +1871,7 @@ class HanassikStore extends ChangeNotifier {
           }
           sawStillImage = true;
         }
-        offset += 8 + padded;
+        offset += 8 + advance;
       }
       if (chunks >= 512 || (isAnimated ? frameCount == 0 : !sawStillImage)) {
         return const ImageHeaderInspection.invalid(mime);
@@ -2042,6 +2040,85 @@ class HanassikStore extends ChangeNotifier {
         bytes[4] == 0x2D;
   }
 
+  static bool _isIsoBmffHeic(Uint8List bytes) {
+    if (bytes.length < 12 ||
+        bytes[4] != 0x66 ||
+        bytes[5] != 0x74 ||
+        bytes[6] != 0x79 ||
+        bytes[7] != 0x70) {
+      return false;
+    }
+
+    final data = ByteData.sublistView(bytes);
+    final boxSize = data.getUint32(0, Endian.big);
+    late final int boxEnd;
+    late final int majorOffset;
+    late final int compatStart;
+
+    if (boxSize == 0) {
+      boxEnd = bytes.length;
+      majorOffset = 8;
+      compatStart = 16;
+    } else if (boxSize == 1) {
+      if (bytes.length < 20) {
+        return false;
+      }
+      final sizeHigh = data.getUint32(8, Endian.big);
+      final sizeLow = data.getUint32(12, Endian.big);
+      if (sizeHigh != 0 || sizeLow < 20 || sizeLow > bytes.length) {
+        return false;
+      }
+      boxEnd = sizeLow;
+      majorOffset = 16;
+      compatStart = 24;
+    } else if (boxSize >= 12) {
+      if (boxSize > bytes.length) {
+        return false;
+      }
+      boxEnd = boxSize;
+      majorOffset = 8;
+      compatStart = 16;
+    } else {
+      return false;
+    }
+
+    if (majorOffset + 4 > boxEnd) {
+      return false;
+    }
+
+    const heicBrands = <String>{
+      'heic',
+      'heix',
+      'hevc',
+      'hevx',
+      'mif1',
+      'msf1',
+    };
+    if (heicBrands.contains(_fourCcAt(bytes, majorOffset))) {
+      return true;
+    }
+
+    var checkedCompat = 0;
+    for (var pos = compatStart;
+        pos + 4 <= boxEnd && checkedCompat < 32;
+        pos += 4) {
+      checkedCompat++;
+      if (heicBrands.contains(_fourCcAt(bytes, pos))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String _fourCcAt(Uint8List bytes, int offset) {
+    return String.fromCharCodes([
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3],
+    ]);
+  }
+
   static _NormalizedAttachment? _normalizeAttachment(
     WorkAttachment attachment,
     Set<String> seenIds, {
@@ -2109,15 +2186,22 @@ class HanassikStore extends ChangeNotifier {
     var imagePixels = 0;
     if (mimeType != null && mimeType.startsWith('image/')) {
       final inspection = inspectImageBytes(bytes);
-      if (!inspection.isValid ||
-          inspection.totalPixels > remainingImagePixels) {
+      if (inspection.isRecognizedImage) {
+        if (!inspection.isValid ||
+            inspection.totalPixels > remainingImagePixels) {
+          return null;
+        }
+        if (mimeType != inspection.mimeType) {
+          mimeType = inspection.mimeType;
+          recovered = true;
+        }
+        imagePixels = inspection.totalPixels;
+      } else if (mimeType == 'image/heic' && _isIsoBmffHeic(bytes)) {
+        mimeType = null;
+        recovered = true;
+      } else {
         return null;
       }
-      if (mimeType != inspection.mimeType) {
-        mimeType = inspection.mimeType;
-        recovered = true;
-      }
-      imagePixels = inspection.totalPixels;
     } else if (mimeType != null) {
       if (!allowedNonImageMimeTypes.contains(mimeType) ||
           (mimeType == 'application/pdf' && !_hasPdfMagic(bytes))) {

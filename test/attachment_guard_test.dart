@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanassik/attachment_fs_io.dart';
 import 'package:hanassik/attachment_guard.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   group('isPathWithinDirectory', () {
     test('rejects sibling directory prefix bypass attempts', () {
       expect(
@@ -212,55 +215,63 @@ void main() {
       final outsideSub = Directory('${siblingDir.path}/sub')..createSync();
       final victimFile = File('${siblingDir.path}/victim.txt')
         ..writeAsStringSync('keep');
-      final escapeDirLink = Link('${pickerDir.path}/escape_dir');
-      try {
-        escapeDirLink.createSync(outsideSub.path);
-      } on FileSystemException catch (error) {
-        markTestSkipped('Symlink creation unavailable: ${error.message}');
+      final linkPath = '${pickerDir.path}/escape_dir';
+      if (!_createDirectoryLink(linkPath, outsideSub.path)) {
+        markTestSkipped(
+          'Directory link creation unavailable in this environment.',
+        );
         return;
       }
 
-      final traversalPath = '${escapeDirLink.path}/../victim.txt';
-      expect(
-        isFilePathWithinDirectory(pickerDir.path, traversalPath),
-        isFalse,
-      );
-      expect(
-        deleteTemporaryFileWithinRoot(pickerDir.path, traversalPath),
-        isFalse,
-      );
-      expect(victimFile.existsSync(), isTrue);
+      try {
+        final traversalPath = '$linkPath/../victim.txt';
+        expect(
+          isFilePathWithinDirectory(pickerDir.path, traversalPath),
+          isFalse,
+        );
+        expect(
+          deleteTemporaryFileWithinRoot(pickerDir.path, traversalPath),
+          isFalse,
+        );
+        expect(victimFile.existsSync(), isTrue);
+      } finally {
+        _removeDirectoryLink(linkPath);
+      }
     });
 
     test('refuses to clear or delete when root directory itself is a symlink',
         () {
       final victimFile = File('${siblingDir.path}/keep.txt')
         ..writeAsStringSync('keep');
-      final symlinkedRoot = Link('${tempBase.path}/symlinked_picker');
-      try {
-        symlinkedRoot.createSync(siblingDir.path);
-      } on FileSystemException catch (error) {
-        markTestSkipped('Symlink creation unavailable: ${error.message}');
+      final linkedRoot = '${tempBase.path}/symlinked_picker';
+      if (!_createDirectoryLink(linkedRoot, siblingDir.path)) {
+        markTestSkipped(
+          'Directory link creation unavailable in this environment.',
+        );
         return;
       }
 
-      expect(clearTemporaryDirectoryWithinRoot(symlinkedRoot.path), 0);
-      expect(clearTemporaryDirectoryWithinRoot('${symlinkedRoot.path}/'), 0);
-      expect(
-        deleteTemporaryFileWithinRoot(
-          symlinkedRoot.path,
-          '${symlinkedRoot.path}/keep.txt',
-        ),
-        isFalse,
-      );
-      expect(
-        deleteTemporaryFileWithinRoot(
-          '${symlinkedRoot.path}/',
-          '${symlinkedRoot.path}/keep.txt',
-        ),
-        isFalse,
-      );
-      expect(victimFile.existsSync(), isTrue);
+      try {
+        expect(clearTemporaryDirectoryWithinRoot(linkedRoot), 0);
+        expect(clearTemporaryDirectoryWithinRoot('$linkedRoot/'), 0);
+        expect(
+          deleteTemporaryFileWithinRoot(
+            linkedRoot,
+            '$linkedRoot/keep.txt',
+          ),
+          isFalse,
+        );
+        expect(
+          deleteTemporaryFileWithinRoot(
+            '$linkedRoot/',
+            '$linkedRoot/keep.txt',
+          ),
+          isFalse,
+        );
+        expect(victimFile.existsSync(), isTrue);
+      } finally {
+        _removeDirectoryLink(linkedRoot);
+      }
     });
 
     test('resolves non-existent paths under filesystem root cleanly', () {
@@ -439,6 +450,132 @@ void main() {
         ),
         isNull,
       );
+    });
+
+    test('handles interleaved empty chunks and propagates stream errors',
+        () async {
+      final withEmptyChunks = await readBoundedStream(
+        Stream.fromIterable([
+          const <int>[],
+          [1, 2],
+          const <int>[],
+          [3],
+          const <int>[],
+        ]),
+        maxBytes: 4,
+      );
+      expect(withEmptyChunks, [1, 2, 3]);
+
+      final tooManyInterleavedEmpty = await readBoundedStream(
+        Stream.fromIterable([
+          [1],
+          ...List<List<int>>.filled(1025, const <int>[]),
+          [2],
+        ]),
+        maxBytes: 4,
+      );
+      expect(tooManyInterleavedEmpty, isNull);
+
+      final controller = StreamController<List<int>>();
+      final errorFuture = readBoundedStream(controller.stream, maxBytes: 10);
+      controller
+        ..add([1, 2])
+        ..addError(StateError('stream failure'));
+      await expectLater(errorFuture, throwsStateError);
+      await controller.close();
+    });
+  });
+
+  group('PickerCacheBridge', () {
+    const channel = MethodChannel('com.hanassik.hanassik/picker_cache');
+
+    tearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      PickerCacheBridge.appCacheDirOverride = null;
+      PickerCacheBridge.pickerCacheDirOverride = null;
+      PickerCacheBridge.clearPickerCacheOverride = null;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    test('short-circuits on non-Android platforms without invoking channel',
+        () async {
+      var channelCalls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        channelCalls++;
+        return null;
+      });
+
+      for (final platform in [TargetPlatform.macOS, TargetPlatform.iOS]) {
+        debugDefaultTargetPlatformOverride = platform;
+        expect(await PickerCacheBridge.getAppCacheDir(), isNull);
+        expect(await PickerCacheBridge.getPickerCacheDir(), isNull);
+        expect(await PickerCacheBridge.clearPickerCache(), isFalse);
+      }
+      expect(channelCalls, 0);
+    });
+
+    test('forwards method calls on Android and coerces null clear result',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final invokedMethods = <String>[];
+      var clearResult = true as bool?;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        invokedMethods.add(call.method);
+        switch (call.method) {
+          case 'getAppCacheDir':
+            return '/data/user/0/com.hanassik.hanassik/cache';
+          case 'getPickerCacheDir':
+            return '/data/user/0/com.hanassik.hanassik/cache/file_picker';
+          case 'clearPickerCache':
+            return clearResult;
+          default:
+            return null;
+        }
+      });
+
+      expect(
+        await PickerCacheBridge.getAppCacheDir(),
+        '/data/user/0/com.hanassik.hanassik/cache',
+      );
+      expect(
+        await PickerCacheBridge.getPickerCacheDir(),
+        '/data/user/0/com.hanassik.hanassik/cache/file_picker',
+      );
+      expect(await PickerCacheBridge.clearPickerCache(), isTrue);
+
+      clearResult = null;
+      expect(await PickerCacheBridge.clearPickerCache(), isFalse);
+      expect(
+        invokedMethods,
+        [
+          'getAppCacheDir',
+          'getPickerCacheDir',
+          'clearPickerCache',
+          'clearPickerCache',
+        ],
+      );
+    });
+
+    test('fails closed on MissingPluginException and PlatformException',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+
+      // No handler registered -> MissingPluginException.
+      expect(await PickerCacheBridge.getAppCacheDir(), isNull);
+      expect(await PickerCacheBridge.getPickerCacheDir(), isNull);
+      expect(await PickerCacheBridge.clearPickerCache(), isFalse);
+
+      // Handler throwing PlatformException -> fail-closed defaults.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        throw PlatformException(code: 'ERR', message: 'boom');
+      });
+      expect(await PickerCacheBridge.getAppCacheDir(), isNull);
+      expect(await PickerCacheBridge.getPickerCacheDir(), isNull);
+      expect(await PickerCacheBridge.clearPickerCache(), isFalse);
     });
   });
 
@@ -792,4 +929,41 @@ void main() {
       }
     });
   });
+}
+
+bool _createDirectoryLink(String linkPath, String targetPath) {
+  if (Platform.isWindows) {
+    final result = Process.runSync(
+      'cmd',
+      [
+        '/c',
+        'mklink',
+        '/J',
+        linkPath.replaceAll('/', '\\'),
+        targetPath.replaceAll('/', '\\'),
+      ],
+    );
+    return result.exitCode == 0;
+  }
+  try {
+    Link(linkPath).createSync(targetPath);
+    return true;
+  } on FileSystemException {
+    return false;
+  }
+}
+
+void _removeDirectoryLink(String linkPath) {
+  if (Platform.isWindows) {
+    Process.runSync(
+      'cmd',
+      ['/c', 'rmdir', linkPath.replaceAll('/', '\\')],
+    );
+    return;
+  }
+  try {
+    Link(linkPath).deleteSync();
+  } on FileSystemException {
+    // Ignore if already removed.
+  }
 }

@@ -2082,6 +2082,297 @@ void main() {
     expect(saved, isFalse);
     expect(store.runs.single.attachments, isEmpty);
   });
+
+  test(
+      'load preserves genuine legacy HEIC attachments as files while rejecting spoofed HEIC',
+      () async {
+    final standardHeic = _minimalIsoBmffHeic(
+      majorBrand: 'heic',
+      compatibleBrands: const ['mif1'],
+    );
+    final compatMif1Heic = _minimalIsoBmffHeic(
+      majorBrand: 'iso6',
+      compatibleBrands: const ['mif1'],
+      useUnboundedBoxSize: true,
+    );
+    final extendedSizeHeic = _minimalIsoBmffHeic(
+      majorBrand: 'heix',
+      compatibleBrands: const ['heic'],
+      useExtendedBoxSize: true,
+    );
+    final truncatedHeic = Uint8List.fromList([
+      0, 0, 0, 24, // declares 24 bytes, only 16 provided
+      ...ascii.encode('ftypheic'),
+      0, 0, 0, 0,
+    ]);
+    final invalidSmallBoxHeic = Uint8List.fromList([
+      0, 0, 0, 8, // invalid boxSize in 2..11
+      ...ascii.encode('ftypheic'),
+      0, 0, 0, 0,
+    ]);
+    final invalidExtendedSizeHeic = Uint8List.fromList([
+      0, 0, 0, 1,
+      ...ascii.encode('ftyp'),
+      0, 0, 0, 0, 0, 0, 0, 16, // < 20
+      ...ascii.encode('heic'),
+    ]);
+
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: '[]',
+      _runsKey: jsonEncode([
+        {
+          'id': 'heic-run',
+          'title': '레거시 HEIC',
+          'templateTitle': '레거시 HEIC',
+          'note': '',
+          'steps': ['확인'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+          'attachments': [
+            {
+              'id': 'legacy-heic',
+              'name': 'photo.heic',
+              'dataBase64': base64Encode(standardHeic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'legacy-mif1',
+              'name': 'compat.heic',
+              'dataBase64': base64Encode(compatMif1Heic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'legacy-ext64',
+              'name': 'ext64.heic',
+              'dataBase64': base64Encode(extendedSizeHeic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'spoofed-heic',
+              'name': 'fake.heic',
+              'dataBase64': base64Encode(utf8.encode('not-heic-payload')),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'truncated-heic',
+              'name': 'trunc.heic',
+              'dataBase64': base64Encode(truncatedHeic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'bad-box-heic',
+              'name': 'badbox.heic',
+              'dataBase64': base64Encode(invalidSmallBoxHeic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'bad-ext-heic',
+              'name': 'badext.heic',
+              'dataBase64': base64Encode(invalidExtendedSizeHeic),
+              'mimeType': 'image/heic',
+            },
+            {
+              'id': 'wrong-mime-heic',
+              'name': 'wrong.png',
+              'dataBase64': base64Encode(standardHeic),
+              'mimeType': 'image/png',
+            },
+          ],
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(
+      store.runs.single.attachments.map((a) => a.id),
+      ['legacy-heic', 'legacy-mif1', 'legacy-ext64'],
+    );
+    for (final attachment in store.runs.single.attachments) {
+      expect(attachment.mimeType, isNull);
+    }
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(
+      reloaded.runs.single.attachments.map((a) => a.id),
+      ['legacy-heic', 'legacy-mif1', 'legacy-ext64'],
+    );
+  });
+
+  test('inspectImageBytes accepts WebP VP8X with odd final top-level chunk',
+      () {
+    final oddFinalVp8x = _minimalVp8xStillWithOddFinalChunk(16, 12);
+    final inspection = HanassikStore.inspectImageBytes(oddFinalVp8x);
+
+    expect(inspection.isValid, isTrue);
+    expect(inspection.mimeType, 'image/webp');
+    expect(inspection.width, 16);
+    expect(inspection.height, 12);
+
+    final truncated = oddFinalVp8x.sublist(0, oddFinalVp8x.length - 1);
+    expect(HanassikStore.inspectImageBytes(truncated).isValid, isFalse);
+  });
+
+  test(
+      'load recovers partial wrong-typed templates key while preserving valid runs',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      'hanassik.hasSeededDefaults': true,
+      _templatesKey: 42,
+      _runsKey: jsonEncode([
+        {
+          'id': 'valid-run',
+          'title': '유지할 업무',
+          'templateTitle': '유지할 업무',
+          'note': '중요 메모',
+          'steps': ['단계 1'],
+          'checked': [false],
+          'startedAt': '2026-06-24T00:00:00.000Z',
+        },
+      ]),
+    });
+
+    final store = await HanassikStore.load();
+    final preferences = await SharedPreferences.getInstance();
+
+    expect(store.recoveredFromStorage, isTrue);
+    expect(store.templates, isEmpty);
+    expect(store.runs, hasLength(1));
+    expect(store.runs.single.id, 'valid-run');
+    expect(store.runs.single.note, '중요 메모');
+    expect(preferences.getString(_templatesKey), '[]');
+
+    final reloaded = await HanassikStore.load();
+    expect(reloaded.recoveredFromStorage, isFalse);
+    expect(reloaded.runs, hasLength(1));
+    expect(reloaded.runs.single.id, 'valid-run');
+  });
+
+  test(
+      'in-flight concurrently queued rejected write leaves next queued edit usable',
+      () async {
+    final basePrefs = await SharedPreferences.getInstance();
+    final spyPrefs = _SpySharedPreferences(basePrefs);
+    final store = HanassikStore(spyPrefs);
+
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '초기 업무', steps: ['확인']),
+    );
+    final runId = store.runs.single.id;
+
+    spyPrefs
+      ..setStringDelay = const Duration(milliseconds: 10)
+      ..failNextSetStringCalls = 1;
+
+    final firstEdit = store.updateRunDetails(
+      runId,
+      title: '실패할 제목',
+      note: '실패 메모',
+    );
+    final secondEdit = store.updateRunDetails(
+      runId,
+      title: '성공할 제목',
+      note: '성공 메모',
+    );
+
+    await expectLater(firstEdit, throwsStateError);
+    expect(await secondEdit, isTrue);
+    expect(store.runs.single.title, '성공할 제목');
+    expect(store.runs.single.note, '성공 메모');
+
+    final persistedRuns = jsonDecode(basePrefs.getString(_runsKey)!) as List;
+    final persisted = persistedRuns.single as Map<String, dynamic>;
+    expect(persisted['title'], '성공할 제목');
+    expect(persisted['note'], '성공 메모');
+  });
+
+  test('deleteRun handles success, missing ID, and write failure rollback',
+      () async {
+    final basePrefs = await SharedPreferences.getInstance();
+    final spyPrefs = _SpySharedPreferences(basePrefs);
+    final store = HanassikStore(spyPrefs);
+
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '첫 업무', steps: ['확인']),
+    );
+    await store.startRun(
+      WorkTemplate(id: 't2', title: '둘째 업무', steps: ['확인']),
+    );
+    final firstRunId = store.runs.first.id;
+    final secondRunId = store.runs.last.id;
+
+    var notifications = 0;
+    store.addListener(() => notifications++);
+
+    // Missing ID is a no-op and does not write or notify.
+    final writesBeforeMissing = spyPrefs.setStringCalls;
+    await store.deleteRun('missing-id');
+    expect(store.runs, hasLength(2));
+    expect(spyPrefs.setStringCalls, writesBeforeMissing);
+    expect(notifications, 0);
+
+    // Failed write preserves in-memory state and does not notify.
+    spyPrefs.failSetString = true;
+    await expectLater(store.deleteRun(firstRunId), throwsStateError);
+    expect(store.runs, hasLength(2));
+    expect(notifications, 0);
+
+    // Successful delete removes run, persists, and notifies.
+    spyPrefs.failSetString = false;
+    await store.deleteRun(firstRunId);
+    expect(store.runs.map((r) => r.id), [secondRunId]);
+    expect(notifications, 1);
+    final persistedRuns = jsonDecode(basePrefs.getString(_runsKey)!) as List;
+    expect(persistedRuns, hasLength(1));
+    expect((persistedRuns.single as Map<String, dynamic>)['id'], secondRunId);
+  });
+
+  test('dismissRecoveryNotice toggles once and ignores no-op calls', () async {
+    SharedPreferences.setMockInitialValues({
+      _templatesKey: '{broken',
+      _runsKey: '[]',
+    });
+    final store = await HanassikStore.load();
+    expect(store.recoveredFromStorage, isTrue);
+
+    var notifications = 0;
+    store.addListener(() => notifications++);
+
+    store.dismissRecoveryNotice();
+    expect(store.recoveredFromStorage, isFalse);
+    expect(notifications, 1);
+
+    store.dismissRecoveryNotice();
+    expect(store.recoveredFromStorage, isFalse);
+    expect(notifications, 1);
+  });
+
+  test('toggleStep ignores missing runId and out-of-bounds indices', () async {
+    final basePrefs = await SharedPreferences.getInstance();
+    final spyPrefs = _SpySharedPreferences(basePrefs);
+    final store = HanassikStore(spyPrefs);
+
+    await store.startRun(
+      WorkTemplate(id: 't1', title: '범위 검사', steps: ['단계 1', '단계 2']),
+    );
+    final runId = store.runs.single.id;
+
+    var notifications = 0;
+    store.addListener(() => notifications++);
+    final writesBefore = spyPrefs.setStringCalls;
+
+    await store.toggleStep('missing-run', 0, true);
+    await store.toggleStep(runId, -1, true);
+    await store.toggleStep(runId, 2, true);
+
+    expect(store.runs.single.checked, [false, false]);
+    expect(store.runs.single.endedAt, isNull);
+    expect(spyPrefs.setStringCalls, writesBefore);
+    expect(notifications, 0);
+  });
 }
 
 class _SpySharedPreferences implements SharedPreferences {
@@ -2090,6 +2381,7 @@ class _SpySharedPreferences implements SharedPreferences {
   final SharedPreferences _inner;
   int setStringCalls = 0;
   bool failSetString = false;
+  int failNextSetStringCalls = 0;
   Object? throwOnSetString;
   Object? throwOnSetBool;
   Duration setStringDelay = Duration.zero;
@@ -2102,6 +2394,10 @@ class _SpySharedPreferences implements SharedPreferences {
     }
     if (throwOnSetString != null) {
       throw throwOnSetString!;
+    }
+    if (failNextSetStringCalls > 0) {
+      failNextSetStringCalls--;
+      return false;
     }
     if (failSetString) {
       return false;
@@ -2353,4 +2649,79 @@ Uint8List _minimalBmp(int width, int height) {
     ..setUint16(26, 1, Endian.little)
     ..setUint16(28, 24, Endian.little);
   return header.buffer.asUint8List();
+}
+
+Uint8List _minimalIsoBmffHeic({
+  required String majorBrand,
+  List<String> compatibleBrands = const [],
+  bool useUnboundedBoxSize = false,
+  bool useExtendedBoxSize = false,
+}) {
+  final body = BytesBuilder()
+    ..add(ascii.encode(majorBrand))
+    ..add(const [0, 0, 0, 0]);
+  for (final brand in compatibleBrands) {
+    body.add(ascii.encode(brand));
+  }
+  final bodyBytes = body.takeBytes();
+  final builder = BytesBuilder();
+  if (useExtendedBoxSize) {
+    final totalSize = 16 + bodyBytes.length;
+    builder
+      ..add((ByteData(4)..setUint32(0, 1, Endian.big)).buffer.asUint8List())
+      ..add(ascii.encode('ftyp'))
+      ..add(
+        (ByteData(8)
+              ..setUint32(0, 0, Endian.big)
+              ..setUint32(4, totalSize, Endian.big))
+            .buffer
+            .asUint8List(),
+      )
+      ..add(bodyBytes);
+  } else {
+    final boxSize = useUnboundedBoxSize ? 0 : 8 + bodyBytes.length;
+    builder
+      ..add(
+        (ByteData(4)..setUint32(0, boxSize, Endian.big)).buffer.asUint8List(),
+      )
+      ..add(ascii.encode('ftyp'))
+      ..add(bodyBytes);
+  }
+  return builder.takeBytes();
+}
+
+Uint8List _minimalVp8xStillWithOddFinalChunk(int width, int height) {
+  final bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14);
+  final vp8lPayload = ByteData(5)
+    ..setUint8(0, 0x2F)
+    ..setUint32(1, bits, Endian.little);
+  final body = BytesBuilder()
+    ..add(ascii.encode('WEBP'))
+    ..add(ascii.encode('VP8X'))
+    ..add((ByteData(4)..setUint32(0, 10, Endian.little)).buffer.asUint8List())
+    ..add([
+      0x00,
+      0,
+      0,
+      0,
+      (width - 1) & 0xFF,
+      ((width - 1) >> 8) & 0xFF,
+      ((width - 1) >> 16) & 0xFF,
+      (height - 1) & 0xFF,
+      ((height - 1) >> 8) & 0xFF,
+      ((height - 1) >> 16) & 0xFF,
+    ])
+    ..add(ascii.encode('VP8L'))
+    ..add((ByteData(4)..setUint32(0, 5, Endian.little)).buffer.asUint8List())
+    ..add(vp8lPayload.buffer.asUint8List());
+  final bodyBytes = body.takeBytes();
+  return (BytesBuilder()
+        ..add(ascii.encode('RIFF'))
+        ..add(
+          (ByteData(4)..setUint32(0, bodyBytes.length, Endian.little))
+              .buffer
+              .asUint8List(),
+        )
+        ..add(bodyBytes))
+      .takeBytes();
 }
